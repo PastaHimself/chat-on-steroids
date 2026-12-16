@@ -44,12 +44,11 @@ it('previews an explicit proposal, safely renders checks and dependencies, and s
   const { api, consumed } = await setup();
   expect(api.instantStatus).toHaveBeenCalledWith(scope.sessionId);
   expect(api.instantPlan).not.toHaveBeenCalled();
-  expect($('Workers').value).toBe('2');
-  expect($<HTMLSelectElement>('Workers').length).toBe(5);
-  change('Workers', '3');
+  expect(document.getElementById('instantWorkers')).toBeNull();
+  expect($('Next').hidden).toBe(true);
   $('Create').click(); $('Create').click(); await settle();
   expect(api.instantPlan).toHaveBeenCalledTimes(1);
-  expect(api.instantPlan).toHaveBeenCalledWith({ ...scope, idea: 'Improve tests', concurrency: 3 });
+  expect(api.instantPlan).toHaveBeenCalledWith({ ...scope, idea: 'Improve tests', concurrency: 5 });
   expect($('Tasks').querySelector('img')).toBeNull();
   expect($('Tasks').textContent).toContain(task.task);
   expect($('Tasks').textContent).toContain(task.verify);
@@ -57,12 +56,15 @@ it('previews an explicit proposal, safely renders checks and dependencies, and s
   expect($('Tasks').textContent).toContain('JSON format only');
   expect($('Tasks').textContent).toContain('You review this result.');
   expect($('Status').textContent).toContain('test-instant');
+  expect($('Next').hidden).toBe(false);
+  expect($('NextText').textContent).toBe(task.task);
+  expect($('NextTime').textContent).toBe('After approval');
   expect(api.instantStart).not.toHaveBeenCalled();
   expect(consumed).not.toHaveBeenCalled();
   $('Close').click(); expect($('Line').hidden).toBe(false);
   $('Open').click(); $('Start').click(); $('Start').click(); await settle();
   expect(api.instantStart).toHaveBeenCalledTimes(1);
-  expect(api.instantStart).toHaveBeenCalledWith({ planId: 'proposal', concurrency: 3 });
+  expect(api.instantStart).toHaveBeenCalledWith({ planId: 'proposal', concurrency: 5 });
   expect(consumed).toHaveBeenCalledTimes(1);
   expect($('Tasks').textContent).not.toContain('private-slot-id');
   expect($('Start').hidden).toBe(true);
@@ -70,8 +72,7 @@ it('previews an explicit proposal, safely renders checks and dependencies, and s
 
 it('limits workers to the configured cap and rejects invalid schedules before handing off epoch milliseconds', async () => {
   const { api } = await setup({ limit: 1 });
-  expect($('Workers').value).toBe('1');
-  expect($<HTMLSelectElement>('Workers').length).toBe(1);
+  expect($('Schedule').hidden).toBe(true);
   $('Create').click(); await settle();
   change('When', '2000-01-01T10:00');
   $('Start').click(); await settle();
@@ -195,25 +196,36 @@ it('refuses to show results for a different session and requires an explicit ret
   expect(api.instantStart).not.toHaveBeenCalled();
 });
 
-it('requires a new chat selection if the displayed target moves before continuing', async () => {
-  const { initInstantChatPicker } = await import('../src/renderer/instant-chat-picker.js');
-  const picker = initInstantChatPicker(), choose = vi.fn();
-  const chat = { id: 'existing', title: '<em>Existing</em>', conversationId: 'original', projectId: 'project', origin: null };
+it('lets a blank chat plan first; an exact target is needed only for approval', async () => {
+  const { initInstantDialog } = await import('../src/renderer/instant-dialog.js');
+  const chat = { id: scope.sessionId, title: '<em>Existing</em>', conversationId: 'original', projectId: scope.projectId, origin: null };
   let candidates = [chat, { ...chat, id: 'no-native-conversation', conversationId: null }];
-  picker.open(() => candidates, choose);
+  const consumed = vi.fn(), bound = vi.fn();
+  const api = {
+    instantStatus: vi.fn(() => ok(null)), instantPlan: vi.fn(() => ok(plan)),
+    instantStart: vi.fn(() => ok(view)), instantControl: vi.fn(() => ok(view))
+  };
+  const dialog = initInstantDialog(api, () => 2);
+  dialog.open(null, scope.projectId, { idea: 'Improve tests', consumed, bound, targets: () => candidates });
+  expect($('TargetRow').hidden).toBe(true);
+  expect(api.instantStatus).not.toHaveBeenCalled();
+  $('Create').click(); await settle();
+  expect(api.instantPlan).toHaveBeenCalledWith({ sessionId: null, projectId: scope.projectId, idea: 'Improve tests', concurrency: 2 });
+  expect($('NextText').textContent).toBe(task.task);
   const target = $<HTMLSelectElement>('ChatTarget');
-  const next = $<HTMLButtonElement>('ChatPickerContinue');
   expect(target.querySelector('em')).toBeNull();
-  expect([...target.options].map(row => row.value)).toEqual(['', 'existing']);
-  change('ChatTarget', 'existing');
+  expect([...target.options].map(row => row.value)).toEqual(['', chat.id]);
+  expect($('Start').disabled).toBe(true);
+  target.value = chat.id;
   target.dispatchEvent(new dom.window.Event('change'));
   candidates = [{ ...chat, conversationId: 'changed' }];
-  next.click();
-  expect(choose).not.toHaveBeenCalled();
-  expect(next.disabled).toBe(true);
-  target.value = 'existing';
+  $('Start').click(); await settle();
+  expect(api.instantStart).not.toHaveBeenCalled();
+  expect($('Start').disabled).toBe(true);
+  target.value = chat.id;
   target.dispatchEvent(new dom.window.Event('change'));
-  next.click();
-  expect(choose).toHaveBeenCalledOnce();
-  expect(choose).toHaveBeenCalledWith(candidates[0]);
+  $('Start').click(); await settle();
+  expect(api.instantStart).toHaveBeenCalledWith({ planId: plan.planId, concurrency: 2, bind: { sessionId: chat.id, conversationId: 'changed' } });
+  expect(bound).toHaveBeenCalledExactlyOnceWith(chat.id);
+  expect(consumed).toHaveBeenCalledOnce();
 });

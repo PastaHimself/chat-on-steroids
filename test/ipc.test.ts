@@ -106,6 +106,20 @@ it('saves "Chats working at once" from Settings and refuses a value outside 0–
   }
 });
 
+it('saves the Instant cap, rejects invalid counts and preserves concurrent edits on stale saves', async () => {
+  const base = getConfig();
+  const update = (instantMaxWorkers: number) => save({ ...base, multiAgent: { ...base.multiAgent, instantMaxWorkers } }, base);
+  try {
+    expect(base.multiAgent.instantMaxWorkers).toBe(2);
+    expect(await update(8)).toMatchObject({ ok: true });
+    for (const invalid of [0, 1.5, 9]) expect(await update(invalid)).toMatchObject({ ok: false });
+    expect(await save(base, base)).toMatchObject({ ok: true });
+    expect(getConfig().multiAgent.instantMaxWorkers).toBe(8);
+  } finally {
+    await save(base);
+  }
+});
+
 it('keeps the reported interface language and the extension preferences through a Settings save', async () => {
   // Neither is part of the settings form. The save replaces the whole `ui` object, so both must be
   // carried through, or the extension would lose its language and its kept preferences.

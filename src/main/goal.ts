@@ -51,7 +51,7 @@ import { instantPlannerPrompt, instantWorkerCountSchema, parseInstantPlan, parse
 import { TaskRequestError } from './task-request.js';
 import { GOAL_MARKER_INSTRUCTION, templateGoalDecision, toolCallFootnote } from '../shared/goal-templates.js';
 import { endPlanCloseoutCount, planCloseoutAsk, resetPlanCloseoutForTests, type PlanCloseout } from './goal-plan-closeout.js';
-import type { GoalBackend } from '../shared/types.js';
+import { instantWorkerLimit, type GoalBackend } from '../shared/types.js';
 import { defaultConfig, getConfig } from './config.js';
 import { getChatModels, refreshForUnoffered } from './chat-models.js';
 import { DEFAULT_HELPER_CHAT_MODEL, resolveChatModel } from '../shared/chat-models.js';
@@ -2655,8 +2655,7 @@ export async function draftInstantPlan(
   onProgress?.({ phase: 'preparing', text: '' });
   if (taskRequestProblem(prompt)) throw new Error(`Enter an idea of at most ${MAX_TASK_REQUEST_CHARS} characters.`);
   const { goal, multiAgent } = getConfig();
-  if (!multiAgent.enabled || !instantWorkerCountSchema.safeParse(workerCount).success ||
-      workerCount > multiAgent.maxWorkers || workerCount > (multiAgent.globalMaxWorkers || Infinity)) {
+  if (!instantWorkerCountSchema.safeParse(workerCount).success || workerCount > instantWorkerLimit(multiAgent)) {
     throw new Error('Enable sub-agents and choose a worker count within the current limit.');
   }
   const saved = goal.helperModel ?? DEFAULT_HELPER_CHAT_MODEL;

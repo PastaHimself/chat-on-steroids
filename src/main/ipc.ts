@@ -83,6 +83,8 @@ import { z } from 'zod';
 import {
   CAPABILITIES,
   browserExtensionRequired,
+  DEFAULT_INSTANT_MAX_WORKERS,
+  instantWorkerLimit,
   CHAT_BROWSERS,
   GOAL_MODES,
   GOAL_PROVIDERS,
@@ -351,6 +353,7 @@ const settingsPatch = z.object({
     defaultModel: z.string().max(80).optional(),
     defaultReasoning: z.enum(['', ...REASONING_EFFORTS]).optional(),
     maxWorkers: z.number().int().min(1).max(8),
+    instantMaxWorkers: z.number().int().min(1).max(8).optional(),
     globalMaxWorkers: z.number().int().min(0).max(64).optional(),
     chatsAtOnce: z.number().int().min(0).max(10).optional(),
     allowUnattributedCalls: z.boolean(),
@@ -626,6 +629,9 @@ function mergeSettings(current: Config, base: SettingsSnapshot, wanted: Settings
       defaultReasoning: pick(current.multiAgent.defaultReasoning, base.multiAgent.defaultReasoning, wanted.multiAgent.defaultReasoning),
       enabled: pick(current.multiAgent.enabled, base.multiAgent.enabled, wanted.multiAgent.enabled),
       maxWorkers: pick(current.multiAgent.maxWorkers, base.multiAgent.maxWorkers, wanted.multiAgent.maxWorkers),
+      instantMaxWorkers: wanted.multiAgent.instantMaxWorkers === undefined ? current.multiAgent.instantMaxWorkers :
+        pick(current.multiAgent.instantMaxWorkers, base.multiAgent.instantMaxWorkers ?? DEFAULT_INSTANT_MAX_WORKERS,
+          wanted.multiAgent.instantMaxWorkers),
       globalMaxWorkers: pick(
         current.multiAgent.globalMaxWorkers ?? 0,
         base.multiAgent.globalMaxWorkers ?? 0,
@@ -1017,6 +1023,9 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
         if ((previous.ui.showTrayIcon !== false) !== (published.ui.showTrayIcon !== false)) syncTrayVisibility?.();
       }
     }, publishBridgePortChange);
+    // A higher limit can immediately release a queued Instant step without waiting for another chat event.
+    if (before.multiAgent.instantMaxWorkers !== next.multiAgent.instantMaxWorkers ||
+        instantWorkerLimit(before.multiAgent) !== instantWorkerLimit(next.multiAgent)) requestInstantPump();
     // Renderer palette changes are immediate, so keep OS/Electron-owned chrome in lock-step too.
     // Without this, selecting Dark on macOS left the title bar, menus and file picker in the
     // system theme until restart (and startup still defaulted to system before index.ts applies it).

@@ -415,6 +415,16 @@ export interface GoalSettings {
   loopPrompt: string;
 }
 
+export const DEFAULT_INSTANT_MAX_WORKERS = 2;
+
+/** Per-plan ceiling before subtracting slots currently held by other chats. */
+export function instantWorkerLimit(settings: MultiAgentSettings): number {
+  return settings.enabled ? Math.min(
+    settings.instantMaxWorkers ?? DEFAULT_INSTANT_MAX_WORKERS,
+    settings.maxWorkers, settings.globalMaxWorkers || 8, settings.chatsAtOnce || 8, 8
+  ) : 0;
+}
+
 /**
  * Experimental multi-agent mode. Disabled by default and deliberately hard to turn on
  * by accident: several ChatGPT tabs driving the same filesystem is a real risk.
@@ -423,6 +433,8 @@ export interface MultiAgentSettings {
   defaultModel?: string;
   defaultReasoning?: ReasoningEffort | '';
   enabled: boolean;
+  /** Shared Instant Mode admission cap. Lowering it never evicts workers already running. */
+  instantMaxWorkers?: number;
   /** Upper bound on simultaneous slot-holding workers in one prime family. */
   maxWorkers: number;
   /**

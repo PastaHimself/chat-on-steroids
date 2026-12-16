@@ -15,7 +15,7 @@ vi.mock('../src/main/config.js', async original => {
     const config = real.defaultConfig();
     return {
       ...config, goal: { ...config.goal, backend: 'api', helperModel: state.model, helperReasoning: state.effort },
-      multiAgent: { ...config.multiAgent, enabled: state.enabled, maxWorkers: 4, globalMaxWorkers: state.globalLimit }
+      multiAgent: { ...config.multiAgent, enabled: state.enabled, maxWorkers: 4, instantMaxWorkers: 3, globalMaxWorkers: state.globalLimit }
     };
   } };
 });
@@ -106,7 +106,7 @@ describe('Instant planner through the temporary ChatGPT helper', () => {
     state.model = 'unseen';
     await expect(draftInstantPlan('Test', 1)).rejects.toThrow('reasoning planner');
     state.model = 'gpt-6';
-    for (const count of [0, 1.5, 5, 9]) await expect(draftInstantPlan('Test', count)).rejects.toThrow('worker count');
+    for (const count of [0, 1.5, 4, 5, 9]) await expect(draftInstantPlan('Test', count)).rejects.toThrow('worker count');
     state.globalLimit = 1;
     await expect(draftInstantPlan('Test', 2)).rejects.toThrow('worker count');
     state.enabled = false;

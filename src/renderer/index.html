@@ -1345,6 +1345,14 @@
                     <input id="globalMaWorkers" aria-labelledby="globalMaWorkersTitle" class="num" type="number" min="0" max="64" step="1" />
                   </div>
 
+                  <div class="setting">
+                    <span class="setting-text">
+                      <b id="instantMaxWorkersTitle">Maximum Instant workers</b>
+                      <em>How many Instant workers can run at once across all chats. Lower chat and worker limits still apply.</em>
+                    </span>
+                    <input id="instantMaxWorkers" aria-labelledby="instantMaxWorkersTitle" class="num" type="number" min="1" max="8" step="1" />
+                  </div>
+
                   <label class="setting">
                     <span class="setting-text">
                       <b>Recover other chats’ tabs</b>
@@ -1715,34 +1723,29 @@
       </form>
     </dialog>
     <!-- #1826 (Haz's review): one schedule per chat, set from its ⋯ menu. Missed runs are skipped unless caught up. -->
-    <dialog class="plugin-dialog schedule-dialog" id="instantChatPicker" aria-labelledby="instantChatPickerTitle">
-      <div class="plugin-dialog-head"><h2 id="instantChatPickerTitle">Choose a chat for Instant</h2></div>
-      <div class="plugin-dialog-body">
-        <p id="instantChatPickerHint">Instant runs from a main chat. Choosing a chat doesn’t send a message.</p>
-        <label id="instantChatPickerField" class="plugin-field" for="instantChatTarget"><span>Chat</span><select id="instantChatTarget"></select></label>
-        <p id="instantChatPickerEmpty" hidden>No main chats are available here. Open a main chat from the sidebar, or send a normal message to create one.</p>
-      </div>
-      <div class="pet-delete-actions">
-        <button id="instantChatPickerCancel" type="button" class="btn">Cancel</button>
-        <button id="instantChatPickerContinue" type="button" class="btn btn-solid">Continue</button>
-      </div>
-    </dialog>
     <dialog class="plugin-dialog schedule-dialog instant-dialog" id="instantDialog" aria-labelledby="instantTitle">
       <div class="plugin-dialog-head"><h2 id="instantTitle">Instant</h2><button class="btn" id="instantClose" type="button">Close</button></div>
       <div class="plugin-dialog-body">
         <div id="instantDraft">
-          <p>A reasoning model plans the work. Review the tasks before starting. Each passed check unlocks the next tasks automatically.</p>
-          <label class="plugin-field" for="instantIdea"><span>Task</span><textarea rows="3" dir="auto" id="instantIdea" placeholder="Describe the task to turn into a plan…"></textarea></label>
-          <div class="schedule-when">
-            <label class="plugin-field" for="instantWorkers"><span>Workers at once</span><select id="instantWorkers"></select></label>
-            <label class="plugin-field" for="instantWhen"><span>Start later (optional)</span><input id="instantWhen" type="datetime-local" /></label>
-          </div>
-          <small class="schedule-note" id="instantZone"></small>
+          <label class="plugin-field" for="instantIdea"><span>What do you want to do?</span><textarea rows="4" dir="auto" id="instantIdea" placeholder="Describe the work you want done…"></textarea></label>
         </div>
+        <section id="instantNext" class="instant-next" aria-labelledby="instantNextTitle" hidden>
+          <strong id="instantNextTitle">Next scheduled message</strong>
+          <p id="instantNextText" dir="auto"></p>
+          <small id="instantNextTime"></small>
+        </section>
+        <label id="instantTargetRow" class="plugin-field" for="instantChatTarget" hidden><span>Run in this chat</span><select id="instantChatTarget"></select></label>
+        <p id="instantNoTarget" class="schedule-note" hidden>No main chat is available here yet. Open or create a main chat to run the plan.</p>
+        <details id="instantSchedule" hidden><summary>Schedule for later</summary>
+          <label class="plugin-field" for="instantWhen"><span>Earliest start</span><input id="instantWhen" type="datetime-local" /></label>
+          <small class="schedule-note" id="instantZone"></small>
+        </details>
         <p id="instantStatus" role="status"></p>
         <p id="instantMessage" dir="auto" hidden></p>
-        <ol id="instantTasks" hidden></ol>
-        <p id="instantReviewNote" hidden>Check the report before accepting. Rejecting a result blocks this run.</p>
+        <details id="instantPlanDetails" hidden><summary>View full plan</summary>
+          <p id="instantReviewNote" hidden>Check the report before accepting. Rejecting a result blocks this run.</p>
+          <ol id="instantTasks" hidden></ol>
+        </details>
         <p id="instantStopNote" class="schedule-note" hidden>Pause stops new assignments. Cancel blocks sends that haven’t been authorized. Work already authorized can still start or finish.</p>
         <p id="instantError" class="plugin-error" role="alert" hidden></p>
       </div>

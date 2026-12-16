@@ -116,7 +116,7 @@ import {
   MAX_GOAL_SYSTEM_PROMPT_CHARS
 } from '../shared/goal.js';
 import { DEFAULT_HANDOFF_LENGTH, DEFAULT_HANDOFF_PROMPT, HANDOFF_LENGTHS, MAX_COMPACT_FOCUS_CHARS, MAX_HANDOFF_PROMPT_CHARS, type HandoffLength } from '../shared/handoff.js';
-import { browserExtensionRequired, type AppState, type Config } from '../shared/types.js';
+import { browserExtensionRequired, DEFAULT_INSTANT_MAX_WORKERS, instantWorkerLimit, type AppState, type Config } from '../shared/types.js';
 import { $, ago, clockTime, compactAgeText, compactNumber, disclosureChevron, el, elapsedDurationText, icon, rowTime, run, setIcon, toast } from './dom.js';
 import { APPROVAL_ANSWERED_TEXT, APPROVAL_PROGRESS_PREFIX, APPROVAL_REPAIR_DEFERRED_TEXT, APPROVAL_SCOPE_IDLE_MS, APPROVAL_SCOPE_MAX_USES, APPROVAL_WAITING_TEXT, type ApprovalCardView } from '../shared/approval-wait.js';
 import { STRICT_REFUSAL_PROGRESS_PREFIX, UNPROVEN_WORKER_NOTICE, UNTRUSTED_NOTICE, UNTRUSTED_WORKER_NOTICE } from '../shared/trust-notices.js';
@@ -132,7 +132,7 @@ import { createChatgptProjectPicker } from './chatgpt-project-picker.js';
 import { openRelatedFolders } from './related-folders-dialog.js';
 import { initScheduleDialog } from './schedule-dialog.js';
 import { initInstantDialog } from './instant-dialog.js';
-import { initInstantChatPicker, instantMainChat } from './instant-chat-picker.js';
+import { instantMainChat } from './instant-chat-picker.js';
 import { nextRunAfter, sameLocalDay, type ScheduleRepeat } from '../shared/schedule.js';
 import { localToolDetail, localToolMetric, localToolTitle } from './tool-titles.js';
 
@@ -197,7 +197,6 @@ let selectedId: string | null = null;
 /** #1826: the chat's schedule dialog, opened from its ⋯ menu and its schedule line. */
 let scheduleDialog: { open(sessionId: string, draft: string): Promise<void> } | null = null;
 let instantDialog: ReturnType<typeof initInstantDialog> | null = null;
-let instantChatPicker: ReturnType<typeof initInstantChatPicker> | null = null;
 let newChatSelected = true;
 let selectedProjectId: string | null = null;
 /** Branch in new chat (#482): the reply the new chat being written will branch from, if any. */
@@ -1556,14 +1555,13 @@ function openInstant(idea: string): void {
   if (!chat) {
     const selection = selectionGeneration;
     const project = selectedProjectId;
-    const candidates = () => selection === selectionGeneration && ownsComposerDraft(owner) && selectedProjectId === project &&
-      authoredComposerText() === source && !imageDrafts.get(owner.key)?.length
-      ? sessions.filter(row => instantMainChat(row) && (!project || projectGroup(row.projectId) === project)) : [];
-    instantChatPicker?.open(candidates, target => {
-      // Switch by the visibly chosen chat, never by a guessed active conversation. Leave both
-      // composers intact: the idea parked here is a copy, not the target composer's own draft.
-      selectSession(target.id);
-      instantDialog?.open(target.id, target.projectId ?? null, { idea: idea.trim(), consumed() {} });
+    instantDialog?.open(null, project, {
+      idea: idea.trim(),
+      targets: () => selection === selectionGeneration && ownsComposerDraft(owner) && selectedProjectId === project &&
+          authoredComposerText() === source && !imageDrafts.get(owner.key)?.length
+        ? sessions.filter(row => instantMainChat(row) && (row.projectId ?? null) === project) : [],
+      bound: target => selectSession(target),
+      consumed() {} // The source is New Chat's draft. Do not clear the destination composer.
     });
     return;
   }
@@ -2663,7 +2661,8 @@ function dateHeading(section: DateSection): HTMLElement {
 function syncInstantSelection(): void {
   const chat = openChatSummary();
   const child = chat?.origin?.kind === 'worker' || chat?.origin?.kind === 'helper';
-  instantDialog?.select(child ? null : chat?.id ?? null, chat?.projectId ?? null);
+  if (child) instantDialog?.reset();
+  else instantDialog?.select(chat?.id ?? null, chat?.projectId ?? selectedProjectId);
 }
 
 function paintSessions(): void {
@@ -8917,6 +8916,7 @@ export function chatSettingsPatch(current: Config): {
       // the per-family worker limit and the optional broker-wide admission cap below.
       enabled: $<HTMLInputElement>('homeMaEnabled').checked,
       maxWorkers: number('maWorkers', current.multiAgent.maxWorkers, 1, 8),
+      instantMaxWorkers: number('instantMaxWorkers', current.multiAgent.instantMaxWorkers ?? DEFAULT_INSTANT_MAX_WORKERS, 1, 8),
       globalMaxWorkers: number('globalMaWorkers', current.multiAgent.globalMaxWorkers ?? 0, 0, 64),
       chatsAtOnce: Math.min(10, Math.max(0, Number.parseInt($<HTMLSelectElement>('chatsAtOnce').value, 10) || 0)),
       allowUnattributedCalls: $<HTMLInputElement>('allowUnattributedCalls').checked,
@@ -9369,7 +9369,7 @@ const CHAT_INPUTS = [
   'goalReviewer',
   'autoCompact',
   'autoCompactTokens',
-  'maWorkers', 'globalMaWorkers', 'chatsAtOnce',
+  'maWorkers', 'instantMaxWorkers', 'globalMaWorkers', 'chatsAtOnce',
   'allowUnattributedCalls',
   'strictChatAllowlist',
   'recoverAgentTabs',
@@ -9452,7 +9452,7 @@ function queuedWaitReason(entry: InputEntry): 'send-check' | 'extension' | 'tool
 export function chatApply(state: AppState, previous?: Config): void {
   const { config, bridge } = state;
   if (previous && previous.tunnel.profileId !== config.tunnel.profileId) {
-    instantDialog?.select(null, null);
+    instantDialog?.reset();
     syncInstantSelection();
   }
   if (previous && JSON.stringify(previous.roots) !== JSON.stringify(config.roots)) reviewPanel?.invalidateChatEdits();
@@ -9505,6 +9505,7 @@ export function chatApply(state: AppState, previous?: Config): void {
   $<HTMLInputElement>('autoCompactTokens').disabled = !config.compaction.auto;
 
   applyChatValue($<HTMLInputElement>('maWorkers'), String(config.multiAgent.maxWorkers), previous?.multiAgent.maxWorkers);
+  applyChatValue($<HTMLInputElement>('instantMaxWorkers'), String(config.multiAgent.instantMaxWorkers ?? DEFAULT_INSTANT_MAX_WORKERS), previous?.multiAgent.instantMaxWorkers);
   applyChatValue(
     $<HTMLInputElement>('globalMaWorkers'),
     String(config.multiAgent.globalMaxWorkers ?? 0),
@@ -10538,6 +10539,7 @@ export async function openScheduledChat(sessionId: string): Promise<void> {
 }
 
 function selectNewChat(projectId: string | null = null, branch: typeof newChatBranch = null): void {
+  instantDialog?.reset();
   quoteSelection?.reset();
   if (editingQuestion) endEditing(true);
   newChatBranch = branch;
@@ -11005,7 +11007,6 @@ export function initChat(next: Deps): void {
   // The composer's Share a folder means a folder on this computer: straight to the picker.
   $('composerFolder').addEventListener('click', () => void addLocalProject());
   scheduleDialog = initScheduleDialog(api, () => void paintScheduleLine());
-  instantChatPicker = initInstantChatPicker();
   instantDialog = initInstantDialog(api, () => {
     const config = deps.state()?.config;
     if (!config?.multiAgent?.enabled) {
@@ -11014,7 +11015,7 @@ export function initChat(next: Deps): void {
     }
     if (config.readOnly) return t('off in read-only mode');
     if (config.multiAgent.autoWorktrees) return t('Instant is unavailable with isolated worker worktrees.');
-    return Math.min(workerSlotLimit(config.multiAgent) ?? 0, config.multiAgent.chatsAtOnce || 8);
+    return instantWorkerLimit(config.multiAgent);
   });
   let sshDialogGeneration = 0;
   const sshProjectDialog = initSshProjectDialog(api, (project, known, asked) => {

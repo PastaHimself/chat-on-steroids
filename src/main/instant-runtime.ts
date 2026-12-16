@@ -1,4 +1,5 @@
-import { onSwarmChange } from './agents.js';
+import { instantWorkerLimit } from '../shared/types.js';
+import { isWorkerConversation, onSwarmChange } from './agents.js';
 import { getChatModels } from './chat-models.js';
 import { onChatsAtOnceChange } from './chats-at-once.js';
 import { getConfig } from './config.js';
@@ -8,7 +9,7 @@ import { setInstantSendAuthority } from './instant-authority.js';
 import { createInstantController, checkInstantTextResult } from './instant-controller.js';
 import { cancelInstantWorker, dispatchInstantWorker, instantWorkerModel, instantWorkerOutcome, recoverInstantWorkerRef, InstantWorkerCapacityError } from './instant-worker.js';
 import { logWarn } from './logger.js';
-import { findSessionByConversation, getSessionOrNullIfMissing } from './session/store.js';
+import { conversationWasSuperseded, findSessionByConversation, getSessionOrNullIfMissing } from './session/store.js';
 import { conversationAccessRefusal } from './session/conversation-access.js';
 import { isSessionRemoving } from './session/removal.js';
 
@@ -30,9 +31,7 @@ function wake(at: number | null) {
 
 function maxWorkers() {
   const { readOnly, multiAgent } = getConfig();
-  if (stopped || readOnly || !multiAgent.enabled || multiAgent.autoWorktrees) return 0;
-  const global = multiAgent.globalMaxWorkers || multiAgent.maxWorkers;
-  return Math.min(global, multiAgent.maxWorkers, multiAgent.chatsAtOnce || 8, 8);
+  return stopped || readOnly || multiAgent.autoWorktrees ? 0 : instantWorkerLimit(multiAgent);
 }
 
 export const instantController = createInstantController({
@@ -42,7 +41,8 @@ export const instantController = createInstantController({
     const session = await getSessionOrNullIfMissing(sessionId);
     if (!session?.conversationId || session.browserRecoveryDismissedAt || isSessionRemoving(sessionId) ||
       session.origin?.kind === 'worker' || session.origin?.kind === 'helper') return null;
-    if (await conversationAccessRefusal(session.conversationId)) return null;
+    if (isWorkerConversation(session.conversationId) || await conversationWasSuperseded(session.conversationId) ||
+      await conversationAccessRefusal(session.conversationId)) return null;
     const exact = await findSessionByConversation(session.conversationId, { requireUnique: true });
     if (exact?.id !== sessionId || exact.projectId !== session.projectId || isSessionRemoving(sessionId)) return null;
     return { conversationId: session.conversationId, projectId: exact.projectId ?? null };

@@ -1315,7 +1315,9 @@ it('opens Instant from Normal on a blank composer without sending or clearing ei
   const main = summary('instant-main', 20_000, 1);
   const unsent = { ...summary('instant-unsent', 20_001, 0), conversationId: null };
   const ok = (data: unknown) => Promise.resolve({ ok: true as const, data });
-  const sendInput = vi.fn(() => ok(null)), instantPlan = vi.fn(() => ok(null)), instantStatus = vi.fn(() => ok(null));
+  const sendInput = vi.fn(() => ok(null)), instantPlan = vi.fn(() => ok({
+    planId: 'plan-id', workerModel: 'Instant', tasks: [{ id: 't1', task: 'Check the title', verify: 'Cite it', dependsOn: [] }]
+  })), instantStatus = vi.fn(() => ok(null));
   const api = new Proxy({
     sendInput, instantPlan, instantStatus,
     listSessions: () => ok({ sessions: [unsent, main], activeId: main.id, pressure: [], total: 2, nextCursor: null }),
@@ -1337,27 +1339,29 @@ it('opens Instant from Normal on a blank composer without sending or clearing ei
   input.dispatchEvent(new w.Event('input', { bubbles: true }));
   w.document.querySelector<HTMLElement>('#composerSettings > summary')!.click();
   $<HTMLButtonElement>('composerInstant').click();
-  expect($<HTMLDialogElement>('instantChatPicker').open).toBe(true);
-  const target = $<HTMLSelectElement>('instantChatTarget');
-  expect([...target.options].map(option => option.value)).toEqual(['', main.id]);
-  expect($<HTMLButtonElement>('instantChatPickerContinue').disabled).toBe(true);
-  target.value = main.id;
-  target.dispatchEvent(new w.Event('change'));
-  $<HTMLButtonElement>('instantChatPickerContinue').click();
-  expect($<HTMLDialogElement>('instantChatPicker').open).toBe(false);
   expect($<HTMLDialogElement>('instantDialog').open).toBe(true);
   expect($<HTMLTextAreaElement>('instantIdea').value).toBe('Draft from New Chat');
-  expect(input.value).toBe('');
-  expect(instantStatus).toHaveBeenCalledWith(main.id);
+  expect($('instantTargetRow').hidden).toBe(true);
+  expect(input.value).toBe('Draft from New Chat');
   expect(instantPlan).not.toHaveBeenCalled();
   expect(sendInput).not.toHaveBeenCalled();
 
+  $<HTMLButtonElement>('instantCreate').click();
+  await vi.waitFor(() => expect($('instantNextText').textContent).toBe('Check the title'));
+  expect(instantPlan).toHaveBeenCalledWith({ idea: 'Draft from New Chat', sessionId: null, projectId: null, concurrency: 2 });
+  const target = $<HTMLSelectElement>('instantChatTarget');
+  expect([...target.options].map(option => option.value)).toEqual(['', main.id]);
+  expect($<HTMLButtonElement>('instantStart').disabled).toBe(true);
+  expect(instantStatus).not.toHaveBeenCalled();
+  expect(input.value).toBe('Draft from New Chat');
+
   $<HTMLButtonElement>('instantClose').click();
+  (w.document.querySelector('[data-id="instant-main"]') as HTMLElement).click();
   input.value = 'Draft already in the main chat';
   input.dispatchEvent(new w.Event('input', { bubbles: true }));
   $<HTMLButtonElement>('composerInstant').click();
-  expect($<HTMLDialogElement>('instantChatPicker').open).toBe(false);
   expect($<HTMLTextAreaElement>('instantIdea').value).toBe('Draft already in the main chat');
   expect(input.value).toBe('Draft already in the main chat');
+  expect(instantStatus).toHaveBeenCalledWith(main.id);
   expect(sendInput).not.toHaveBeenCalled();
 });

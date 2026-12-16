@@ -16,6 +16,7 @@
 import { randomUUID } from 'node:crypto';
 import type { AgentInfo, AgentMessage, AgentState, ReasoningEffort, SwarmState } from '../shared/session.js';
 import { REASONING_EFFORTS, isReasoningEffort } from '../shared/session.js';
+import { DEFAULT_INSTANT_MAX_WORKERS } from '../shared/types.js';
 import { getConfig } from './config.js';
 import { automaticPauseRefusal, setWorkerSlotSource, workerSlotsRefusal } from './chats-at-once.js';
 import { liveConnectorName } from './mcp/surfaces.js';
@@ -1654,11 +1655,11 @@ export function freeWorkerSlots(runId?: string): number {
  * admission cannot: two independent primes may stage concurrently, so ignoring an unpublished
  * reservation here would let both calls accept the same final global slot.
  */
-function globalOccupiedWorkerSlots(): number {
+function globalOccupiedWorkerSlots(instantOnly = false): number {
   let occupied = 0;
   for (const run of runs.values()) {
     for (const agent of run.agents.values()) {
-      if (agent.info.role === 'worker' && occupiesSlot(agent.info.state)) occupied += 1;
+      if (agent.info.role === 'worker' && (!instantOnly || agent.info.instant) && occupiesSlot(agent.info.state)) occupied += 1;
     }
   }
   return occupied;
@@ -2417,6 +2418,16 @@ export function spawn(input: SpawnInput, options: SpawnOptions = {}): SpawnResul
       `GLOBAL_WORKER_LIMIT: that would make ${globalTotal} live workers across all prime families; ` +
         `the global worker admission limit set in the app is ${globalMax}. Wait for a worker to stop and try again.`
     );
+  }
+
+  // Instant slots span every chat, but ordinary workers only count against the existing limits.
+  // Reserve here, synchronously with staging, so concurrent plans cannot both take the last slot.
+  const instantCount = planned.filter(worker => worker.instant).length;
+  const instantMax = getConfig().multiAgent.instantMaxWorkers ?? DEFAULT_INSTANT_MAX_WORKERS;
+  if (instantCount && globalOccupiedWorkerSlots(true) + instantCount > instantMax) {
+    if (resumedDormant) parkRun(run, 'a new spawn was rejected by the Instant worker limit');
+    else if (createdFreshRun) runs.delete(run.runId);
+    throw new WorkerCapacityError(`INSTANT_WORKER_LIMIT: all chats together can run at most ${instantMax} Instant workers.`);
   }
 
   const ids: string[] = [];

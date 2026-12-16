@@ -1764,7 +1764,7 @@ it('opens Instant from its menu and from a typed command without sending the ide
   row!.click(); await settle();
   expect(dialog.open).toBe(true);
   expect(api.instantPlan).not.toHaveBeenCalled();
-  expect((w.document.getElementById('instantWorkers') as HTMLSelectElement).options).toHaveLength(3);
+  expect(w.document.getElementById('instantWorkers')).toBeNull();
   w.document.getElementById('instantClose')!.click();
   input.value = '/instant Audit this module';
   w.document.getElementById('composer')!.dispatchEvent(new w.Event('submit', { bubbles: true, cancelable: true }));
@@ -1774,6 +1774,7 @@ it('opens Instant from its menu and from a typed command without sending the ide
   w.document.getElementById('instantCreate')!.click(); await settle();
   expect(api.instantPlan).toHaveBeenCalledWith({ sessionId: summary([]).id, projectId: null, idea: 'Audit this module', concurrency: 2 });
   expect(api.instantStart).not.toHaveBeenCalled();
+  expect(w.document.getElementById('instantNextText')?.textContent).toBe('Review the schema');
   expect(input.value).toBe('/instant Audit this module');
   w.document.getElementById('instantStart')!.click(); await settle();
   expect(api.instantStart).toHaveBeenCalledWith({ planId: 'draft-id', concurrency: 2 });
@@ -1782,11 +1783,11 @@ it('opens Instant from its menu and from a typed command without sending the ide
 });
 
 it.each([
-  { name: 'new chat', existing: false, skills: [] },
-  { name: 'same-name skill', existing: true, skills: [{ id: 'instant', name: 'Instant' }] }
-])('never sends a typed Instant task on an ambiguous or ineligible path: $name', async ({ existing, skills }) => {
+  { name: 'new chat', existing: false, skills: [], opens: true },
+  { name: 'same-name skill', existing: true, skills: [{ id: 'instant', name: 'Instant' }], opens: false }
+])('never sends a typed Instant task to the normal composer: $name', async ({ existing, skills, opens }) => {
   const { w, live, input } = await typed('/instant preserve me', skills, existing);
-  expect((w.document.getElementById('instantDialog') as HTMLDialogElement).open).toBe(false);
+  expect((w.document.getElementById('instantDialog') as HTMLDialogElement).open).toBe(opens);
   expect(input.value).toBe('/instant preserve me');
   expect(live.sent).toHaveLength(0);
 });

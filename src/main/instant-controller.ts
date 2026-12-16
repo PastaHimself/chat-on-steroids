@@ -24,15 +24,18 @@ const storedRunSchema = scopeSchema.extend({
 const storeSchema = z.object({ version: z.literal(1), runs: z.array(storedRunSchema).max(MAX_RUNS) }).strict();
 type Scope = z.infer<typeof scopeSchema>;
 type Run = z.infer<typeof storedRunSchema>;
-type Draft = Scope & { plan: InstantPlan; planId: string; createdAt: number; model: string; concurrency: number };
+// Only ephemeral planner output can lack a target. A saved run always has its exact chat.
+type DraftScope = Scope | (Pick<Scope, 'profileId' | 'projectId'> & { sessionId: null; conversationId: null });
+type Draft = DraftScope & { plan: InstantPlan; planId: string; createdAt: number; model: string; concurrency: number };
 
 export const instantDraftRequestSchema = z.object({
-  idea: z.string().trim().min(1).max(12000), sessionId: id, projectId: id.nullable(),
+  idea: z.string().trim().min(1).max(12000), sessionId: id.nullable(), projectId: id.nullable(),
   concurrency: z.number().int().min(1).max(8).optional()
 }).strict();
 export const instantStartRequestSchema = z.object({
   planId: z.string().uuid(), concurrency: z.number().int().min(1).max(8),
-  notBefore: z.number().int().nonnegative().optional()
+  notBefore: z.number().int().nonnegative().optional(),
+  bind: scopeSchema.pick({ sessionId: true, conversationId: true }).strict().optional()
 }).strict();
 export const instantControlRequestSchema = z.object({
   runId: z.string().uuid(),
@@ -224,6 +227,12 @@ export function createInstantController(deps: InstantControllerDeps) {
     return run;
   }
 
+  // Preserve the approved plan ceiling, but apply lower live settings to future claims.
+  // Already admitted workers may finish; a new one waits for an available slot.
+  function atLiveLimit(queue: InstantQueue) {
+    return queue.tasks.filter(task => task.status === 'running').length >= deps.maxWorkers();
+  }
+
   async function pump() {
     if (persistenceBlocked || deps.canPump?.() === false) { deps.wake?.(null); return; }
     try {
@@ -238,14 +247,14 @@ export function createInstantController(deps: InstantControllerDeps) {
           continue;
         }
         run = await reconcile(run);
-        if (deps.maxWorkers() < 1 || run.queue.maxWorkers > deps.maxWorkers()) {
+        if (deps.maxWorkers() < 1) {
           if (run.queue.status === 'running') await replace({
             ...run, queue: controlInstantQueue(run.queue, 'pause'),
-            message: 'The current multi-agent limit is lower than this run’s worker setting.'
+            message: 'Instant workers are unavailable with the current settings.'
           });
           continue;
         }
-        while (!stopRequests.has(run.queue.runId) && deps.canPump?.() !== false) {
+        while (!stopRequests.has(run.queue.runId) && deps.canPump?.() !== false && !atLiveLimit(run.queue)) {
           const claimed = claimInstantTask(run.queue, now(), randomUUID());
           if (!claimed) break;
           const task = claimed.task;
@@ -282,7 +291,7 @@ export function createInstantController(deps: InstantControllerDeps) {
     if (persistenceBlocked || deps.canPump?.() === false) { deps.wake(null); return; }
     let at = Number.POSITIVE_INFINITY;
     for (const run of runs ?? []) {
-      const wake = nextInstantWakeAt(run.queue);
+      const wake = atLiveLimit(run.queue) ? null : nextInstantWakeAt(run.queue);
       // A scheduled start may have crossed its deadline while another run was reconciling.
       // Zero is immediate work, kicked by the caller or broker event, not a timer retry.
       if (wake !== null && !stopRequests.has(run.queue.runId)) {
@@ -296,21 +305,35 @@ export function createInstantController(deps: InstantControllerDeps) {
   return {
     async draft(raw: InstantDraftRequest): Promise<InstantDraftView> {
       const request = instantDraftRequestSchema.parse(raw);
-      const concurrency = request.concurrency ?? Math.min(2, deps.maxWorkers());
+      const concurrency = request.concurrency ?? deps.maxWorkers();
       ensureWorkerCount(concurrency);
       if (drafting) throw new Error('An Instant plan is already being drafted.');
       const workerModel = deps.workerModel();
       if (!workerModel) throw new Error('No verified Instant model is available. Refresh ChatGPT’s model list first.');
       drafting = true;
       try {
-        const current = await deps.session(request.sessionId);
-        if (!current || current.projectId !== request.projectId) throw new Error('Open an existing ChatGPT chat before using /instant.');
-        const scope = { ...current, sessionId: request.sessionId, profileId: profileId() };
+        const pin = { projectId: request.projectId, profileId: profileId() };
+        let scope: DraftScope = { ...pin, sessionId: null, conversationId: null };
+        if (request.sessionId !== null) {
+          const current = await deps.session(request.sessionId);
+          if (!current || current.projectId !== pin.projectId || profileId() !== pin.profileId) {
+            throw new Error('Open an existing ChatGPT chat before using /instant.');
+          }
+          scope = { ...pin, sessionId: request.sessionId, conversationId: current.conversationId };
+        }
         const plan = instantPlanSchema.parse(await deps.draftPlan(request.idea, concurrency));
-        if (!await scopeCurrent(scope)) throw new Error('The chat changed during planning. Generate a new plan.');
-        for (const [key, draft] of drafts) if (now() - draft.createdAt > DRAFT_TTL) drafts.delete(key);
-        for (const [key, draft] of drafts) if (draft.sessionId === scope.sessionId) drafts.delete(key);
-        if (drafts.size >= MAX_RUNS) drafts.delete(drafts.keys().next().value!);
+        if (profileId() !== pin.profileId || (scope.sessionId !== null && !await scopeCurrent(scope))) {
+          throw new Error('The chat changed during planning. Generate a new plan.');
+        }
+        for (const [key, draft] of drafts) {
+          const sameComposer = draft.sessionId === scope.sessionId &&
+            (scope.sessionId !== null || (draft.projectId === pin.projectId && draft.profileId === pin.profileId));
+          if (sameComposer || now() - draft.createdAt > DRAFT_TTL) drafts.delete(key);
+        }
+        if (drafts.size >= MAX_RUNS) {
+          const oldest = drafts.keys().next();
+          if (!oldest.done) drafts.delete(oldest.value);
+        }
         const planId = randomUUID();
         drafts.set(planId, { ...scope, plan, planId, createdAt: now(), model: workerModel, concurrency });
         return { planId, tasks: structuredClone(plan.tasks), workerModel };
@@ -324,20 +347,35 @@ export function createInstantController(deps: InstantControllerDeps) {
         const draft = drafts.get(request.planId);
         if (!draft || now() - draft.createdAt > DRAFT_TTL) throw new Error('This plan expired. Generate it again.');
         if (draft.concurrency !== request.concurrency) throw new Error('Generate a new plan for the changed worker count.');
-        if (!await scopeCurrent(draft)) throw new Error('This chat changed. Generate a new Instant plan.');
-        if (deps.workerModel() !== draft.model) throw new Error('The Instant model changed. Generate a new plan.');
+        // Never infer a chat from the active tab or let Start retarget a chat-bound plan.
+        if (draft.sessionId !== null && request.bind) throw new Error('This plan already belongs to a chat.');
+        const target = draft.sessionId === null ? request.bind : draft;
+        if (!target) throw new Error('Choose a main ChatGPT chat before starting this plan.');
+        const { sessionId, conversationId } = target;
+        const scope = { sessionId, conversationId, projectId: draft.projectId, profileId: draft.profileId };
         const current = await load();
-        if (current.some(run => run.sessionId === draft.sessionId && !terminal(run.queue))) {
+        if (profileId() !== scope.profileId || !await scopeCurrent(scope)) {
+          if (draft.sessionId === null && profileId() === scope.profileId) {
+            throw new Error('That chat changed or is unavailable. Choose another main chat.');
+          }
+          throw new Error('This chat changed. Generate a new Instant plan.');
+        }
+        // Planning may have superseded the draft while the chat was being checked.
+        if (drafts.get(request.planId) !== draft || now() - draft.createdAt > DRAFT_TTL) {
+          throw new Error('This plan expired. Generate it again.');
+        }
+        ensureWorkerCount(request.concurrency);
+        if (deps.workerModel() !== draft.model) throw new Error('The Instant model changed. Generate a new plan.');
+        if (current.some(run => run.sessionId === sessionId && !terminal(run.queue))) {
           throw new Error('Finish or cancel this chat’s existing Instant run first.');
         }
-        const retained = current.filter(run => run.sessionId !== draft.sessionId);
+        const retained = current.filter(run => run.sessionId !== sessionId);
         const active = retained.filter(run => !terminal(run.queue));
         if (active.length >= MAX_RUNS) throw new Error('Too many active Instant runs.');
         const historySlots = MAX_RUNS - 1 - active.length;
         const past = historySlots ? retained.filter(run => terminal(run.queue)).slice(-historySlots) : [];
-        const { sessionId, projectId, conversationId, profileId: pinnedProfileId } = draft;
         const queue = controlInstantQueue(createInstantQueue(draft.plan, request.concurrency, randomUUID(), request.notBefore ?? 0), 'approve');
-        const run = { sessionId, projectId, conversationId, profileId: pinnedProfileId, model: draft.model, queue, refs: {} };
+        const run = { ...scope, model: draft.model, queue, refs: {} };
         try { await save([...active, ...past, run]); }
         catch (error) {
           // A Start that failed its durable write was never authorized to execute in this app.
@@ -375,7 +413,7 @@ export function createInstantController(deps: InstantControllerDeps) {
           } else {
             if (request.action === 'resume') {
               if (!await scopeCurrent(run)) throw new Error('The original chat or project changed.');
-              ensureWorkerCount(run.queue.maxWorkers);
+              ensureWorkerCount(Math.min(run.queue.maxWorkers, deps.maxWorkers()));
             }
             queue = controlInstantQueue(run.queue, request.action);
           }

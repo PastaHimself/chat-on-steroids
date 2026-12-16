@@ -5781,3 +5781,8 @@ select option::checkmark { order: 1; margin-inline-start: auto; color: var(--ink
   vertical-align: middle;
 }
 .sidebar-brand .app-badge { margin-left: -4px; }
+
+.instant-next { border: 1px solid var(--line); background: var(--sunk); border-radius: 9px; padding: 10px 12px; }
+.instant-next p { white-space: pre-wrap; overflow-wrap: anywhere; margin: 6px 0; }
+.instant-next small { color: var(--soft); }
+:is(#instantSchedule, #instantPlanDetails) summary { cursor: pointer; color: var(--soft); }
