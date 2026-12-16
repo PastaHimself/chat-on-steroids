@@ -23,7 +23,10 @@ export interface InboundTiming {
   calls: number;
   phases: Record<InboundPhase, number>;
 }
-const store = new AsyncLocalStorage<{ requestId: string | null; providerSessionKey: string | null; timing?: InboundTiming; publication?: OutputPublication; providerRequest: boolean }>();
+// Separate from requestId: a recent native proof may qualify a single plan write,
+// never the caller's inbox, workspace, transcript or general request authority.
+export type PlanAnchor = { requestId: string; recordingActive: () => boolean };
+const store = new AsyncLocalStorage<{ planAnchor: PlanAnchor | null; requestId: string | null; providerSessionKey: string | null; timing?: InboundTiming; publication?: OutputPublication; providerRequest: boolean }>();
 
 /** Fixed-size, process-local numbers only: no payload, credential, path or chat identity. */
 export function createInboundTiming(): InboundTiming {
@@ -57,9 +60,10 @@ export function formatInboundTiming(timing: InboundTiming): string {
 }
 
 /** Runs `body` with the request id of the HTTP request currently being served. */
-export function withInboundRequestId<T>(requestId: string | null, body: () => T, timing?: InboundTiming, publication?: OutputPublication, providerRequest = false, providerSessionKey: string | null = null): T {
-  return store.run({ requestId, providerSessionKey, timing, publication, providerRequest }, body);
+export function withInboundRequestId<T>(requestId: string | null, body: () => T, timing?: InboundTiming, publication?: OutputPublication, providerRequest = false, providerSessionKey: string | null = null, planAnchor: PlanAnchor | null = null): T {
+  return store.run({ planAnchor, requestId, providerSessionKey, timing, publication, providerRequest }, body);
 }
+export function inboundPlanAnchor(): PlanAnchor | null { return store.getStore()?.planAnchor ?? null; }
 export function inboundProviderRequest(): boolean { return store.getStore()?.providerRequest === true; }
 
 /** Shared by calls in one HTTP response; socket completion alone is not a remote receipt. */

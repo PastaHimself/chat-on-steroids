@@ -30,7 +30,7 @@ import { buildServer, resetToolClock, type ToolContext } from './tools.js';
 import { SURFACE_IDS, configuredConnectorName, type SurfaceId } from './surfaces.js';
 import { noteRouteRequestArrived } from '../tunnel/route-settle.js';
 import { providerSessionDiagnostic, providerSessionKey } from './provider-session.js';
-import { observeProviderSessionRequest } from '../session/correlation.js';
+import { observeProviderSessionRequest, providerSessionOwner } from '../session/correlation.js';
 
 const MAX_BODY_BYTES = 8 * 1024 * 1024;
 
@@ -520,7 +520,17 @@ export async function startMcpServer(
         }
       }
       if (res.destroyed) return;
-      withInboundRequestId(requestId, () => void route.handler(req, res, body), timing, publication, !selfTest && !tunnelProbe, providerKey);
+      // #2541: snapshot a *native* proof only when the header was absent, never
+      // when malformed. Its id cannot serve as this request's id, including in exec.
+      const tool = (body as { params?: { name?: unknown } } | undefined)?.params?.name;
+      const anchor = providerKey && route.id === 'core' && (tool === 'update_plan' || tool === 'exec') &&
+        req.headers['x-request-id'] === undefined ? providerSessionOwner(providerKey) : null;
+      const recordingActive = () => {
+        const live = getContext();
+        return (live.setupProfileId ?? null) === providerProfileId && (live.sessionTools ?? getConfig().sessions.record);
+      };
+      withInboundRequestId(requestId, () => void route.handler(req, res, body), timing, publication, !selfTest && !tunnelProbe,
+        providerKey, anchor && recordingActive() ? { requestId: anchor.requestId, recordingActive } : null);
     };
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       void readBoundedJsonBody(req).then((parsed) => {

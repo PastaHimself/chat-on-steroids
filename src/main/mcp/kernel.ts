@@ -156,6 +156,17 @@ function workerConnectionProfileRefusal(caller: CallCaller): string | null {
     owner.setupProfileId !== caller.setupProfileId ? WORKER_CONNECTION_PROFILE_REFUSAL : null;
 }
 
+// Headerless plan recovery does not assign a caller identity. Limit it to
+// ordinary, non-worker chats and recheck mutable policy at the plan write.
+export function allowsAnchoredPlan(conversationId: string): boolean {
+  return getConfig().multiAgent.allowUnattributedCalls && !strictChatAllowlistEnabled() &&
+    !isChatBlocked(conversationId) && !compactingConversation(conversationId) && !rotationFenced(conversationId) &&
+    !workerPrimeOwner(conversationId).owned && !isReviewerConversation(conversationId) &&
+    !instantReaderRestricted(conversationId) && !instantReaderRestricted(null) &&
+    !retiredWorkerForConversation(conversationId) && !dormantWorkerNotice(conversationId) &&
+    !silentCeilingWorkerNotice(conversationId) && !endedWorkerNotice(conversationId);
+}
+
 const untrustedNoticeEpisodes = new Map<string, true>();
 const UNTRUSTED_NOTICE_MAX = 128;
 
