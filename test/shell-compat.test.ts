@@ -2193,6 +2193,39 @@ it.each([false, true])('rechecks the cold shell picker owner when its account st
   expect(f.doc.querySelector('[data-model-picker-view]')).toBeNull();
   if (cancelled) expect(f.actions).not.toHaveBeenCalled();
 });
+it.each(['ready', 'cancelled', 'missing'] as const)('waits for the shell picker owner when only React props hydrate (%s)', async mode => {
+  vi.useFakeTimers();
+  try {
+    const f = fixture(), config = f.props.modelListConfig;
+    f.props.modelListConfig = null;
+    const enter = vi.fn();
+    f.trigger.addEventListener('keydown', enter);
+    let current = true;
+    const reports: any[] = [];
+    // The trigger itself is already mounted. Hydrating the native owner need
+    // not produce an attribute, subtree or text change for MutationObserver.
+    f.win.setTimeout(() => {
+      if (mode === 'cancelled') current = false;
+      if (mode !== 'missing') f.props.modelListConfig = config;
+    }, 400);
+    const result = f.api.selectModelSettings('gpt-5-6-thinking', 'high', () => current,
+      (trace: unknown) => reports.push(trace), undefined, true);
+    await vi.advanceTimersByTimeAsync(15_100);
+    expect(await result).toBe(mode === 'ready');
+    if (mode === 'ready') {
+      expect(reports.at(-1)).toMatchObject({ outcome: 'confirmed', selected: { model: 'gpt-5-6-thinking', effort: 'high' } });
+      expect(enter).toHaveBeenCalledTimes(1);
+      expect(await f.api.exactModelCurrent('gpt-5-6-thinking', 'high')).toBe(true);
+    } else {
+      expect(reports.at(-1)).toMatchObject({ outcome: 'failed', failedPhase: 'trigger',
+        failure: mode === 'cancelled' ? 'owner-lost' : 'unreadable' });
+      expect(enter).not.toHaveBeenCalled();
+      expect(f.actions).not.toHaveBeenCalled();
+    }
+    expect(f.doc.querySelector('[data-model-picker-view]')).toBeNull();
+    expect(vi.getTimerCount()).toBe(0);
+  } finally { vi.useRealTimers(); }
+});
 it.each(['duplicate-version', 'duplicate-bucket', 'contradictory-selection', 'unknown-effort', 'disabled'])('rejects unknown/ambiguous picker evidence: %s', async mode => {
   const f = fixture();
   if (mode === 'duplicate-version') f.versions[1]!.selected = true;

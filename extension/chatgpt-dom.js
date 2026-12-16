@@ -3908,9 +3908,10 @@ var CLF_DOM = (() => {
     });
     // Fiber metadata can hydrate after the menu DOM mounted without a further DOM mutation.
     const state = predicate => wait(async () => { const value = await read(); return value && (!predicate || predicate(value)) ? value : null; }, 3000, 250);
-    // The shell trigger needs MAIN ownership proof. A cold account can hydrate
-    // after the first reply, so DOM readiness must refresh that proof as well.
-    const readyTrigger = () => wait(async () => { await read(); return trigger(); }, 15000);
+    // A cold shell may attach the picker owner to an existing trigger without
+    // changing any DOM. Refresh MAIN's proof on the same bounded cadence as
+    // the open panel, never by clicking an unverified button.
+    const readyTrigger = () => wait(async () => { await read(); return trigger(); }, 15000, 250);
     const key = (node, value) => { if (!node || !stillCurrent()) return false; node.focus(); node.dispatchEvent(new KeyboardEvent('keydown', { key: value, code: value, bubbles: true, cancelable: true })); return true; };
     return {
       state,

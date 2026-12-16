@@ -14440,9 +14440,18 @@
         if (trace.phase === 'enumerate-version') selectionCatalogStatus = 'incomplete';
         else if (trace.phase === 'open' && selectionCatalogStatus === 'passive') selectionCatalogStatus = 'picker_without_enumeration';
       };
+      // A strict planner never falls back to another model. Keep a bounded, content-free
+      // stage so an unreadable picker can be diagnosed without opening someone’s chat.
+      let strictPickerStage = '';
+      const strictPickerDiagnostic = trace => {
+        if (trace?.outcome === 'failed' && ['passive', 'trigger', 'chat-surface', 'open', 'read', 'enumerate-version',
+          'resolve', 'select-version', 'select-effort', 'restore-version', 'restore-effort', 'close'].includes(trace.failedPhase)) {
+          strictPickerStage = trace.failedPhase;
+        }
+      };
       const modelConfirmed = input.exactModel === true
         ? !intoRunningTurn() && CLF_DOM.supportsStrictModelSelection === true &&
-          await CLF_DOM.selectModelSettings(input.model, input.reasoningEffort, onTarget, undefined, undefined, true)
+          await CLF_DOM.selectModelSettings(input.model, input.reasoningEffort, onTarget, strictPickerDiagnostic, undefined, true)
         : intoRunningTurn() || await (collectSelectionCatalog
           ? CLF_DOM.selectModelSettings(input.model, input.reasoningEffort, onTarget, selectionDiagnostic, collectCatalog)
           : CLF_DOM.selectModelSettings(input.model, input.reasoningEffort, onTarget));
@@ -14453,7 +14462,7 @@
         return fail(limited || t(
           'content_delivery_model_unconfirmed',
           'Requested model or reasoning could not be confirmed'
-        ) + (why ? ` (${why})` : ''), limited ? undefined : 'model-unconfirmed');
+        ) + (why ? ` (${why})` : '') + (strictPickerStage ? ` [picker-stage=${strictPickerStage}]` : ''), limited ? undefined : 'model-unconfirmed');
       }
       // Native picker closure can precede re-enabling the same editor. Wait before
       // its one insertion; a disabled editing host is not a rejected helper prompt.

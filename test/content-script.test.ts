@@ -3592,11 +3592,31 @@ describe('desktop input delivery and helper ownership', () => {
     live.document.querySelector('[data-testid="send-button"]')!.addEventListener('click', sent);
     expect(await live.runtimeMessage({ type: 'clf-desktop-input', id: inputId, conversationId: null })).toEqual({ ok: false });
     expect(live.sent.find(item => item.type === 'desktop_input' && item.requiresAuthorization)?.strictModelCapable).toBe(true);
-    expect(picker.selectModelSettings).toHaveBeenCalledWith('gpt-6', 'high', expect.any(Function), undefined, undefined, true);
+    expect(picker.selectModelSettings).toHaveBeenCalledWith('gpt-6', 'high', expect.any(Function), expect.any(Function), undefined, true);
     expect(picker.exactModelCurrent).toHaveBeenCalledWith('gpt-6', 'high');
     expect(sent).not.toHaveBeenCalled();
     expect(live.sent.find(item => item.type === 'desktop_input' && item.authorize)).toBeUndefined();
     expect(live.sent.find(item => item.type === 'desktop_input' && item.fail)?.detail).toBe('model-unconfirmed');
+  });
+
+  it.each(['trigger', 'read', 'unrecognized page text'])('logs only a bounded stage on a strict picker refusal (%s)', async phase => {
+    live = await harness(`https://chatgpt.com/?cos-input=${inputId}`, {
+      desktop_input: message => ({ ok: true, data: message.fail ? { ok: true }
+        : { input: claimed({ model: 'gpt-6', reasoningEffort: 'high', exactModel: true }) } })
+    });
+    const picker = (live.window as any).CLF_DOM;
+    picker.selectModelSettings = vi.fn(async (_model, _effort, _current, diagnostic) => {
+      diagnostic({ outcome: 'failed', failedPhase: phase, privateText: 'never log this' });
+      return false;
+    });
+    expect(await live.runtimeMessage({ type: 'clf-desktop-input', id: inputId, conversationId: null })).toEqual({ ok: false });
+    const failure = live.sent.find(item => item.type === 'desktop_input' && item.fail);
+    expect(failure?.detail).toBe('model-unconfirmed');
+    expect(failure?.error).not.toContain('never log this');
+    expect(failure?.error).not.toContain('unrecognized page text');
+    expect(failure?.error.includes(`[picker-stage=${phase}]`)).toBe(phase !== 'unrecognized page text');
+    expect(composerText(live.document)).toBe('');
+    expect(live.sent.some(item => item.type === 'desktop_input' && item.authorize)).toBe(false);
   });
 
   it.each(['fresh', 'existing', 'unrequested', 'failed', 'skipped'])('forwards catalog evidence only with its owned fresh Send (%s)', async kind => {
