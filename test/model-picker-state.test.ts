@@ -854,6 +854,69 @@ it('invalidates mounted selection proof when provider state becomes unrecognized
   f.state.currentSelection.thinkingEffort = 'unknown-provider-value';
   expect(await read()).toBeNull();
 });
+it.each(['closed-panel', 'closed-menu', 'hidden', 'css-hidden', 'authored'] as const)(
+  'never confirms an exact effort from a retained picker (%s)', async mode => {
+    vi.useFakeTimers();
+    const f = fixture(), { window: win } = page, doc = win.document;
+    const trigger = doc.querySelector('form button[aria-haspopup="menu"]')!;
+    // This layout only publishes the current choice on the live portal. A
+    // prior portal remains mounted, with its own immutable exact metadata.
+    delete (trigger as any).__reactFiber$test;
+    const makePanel = (bucket: number) => {
+      const menu = doc.createElement('div'), content = doc.createElement('div');
+      menu.setAttribute('role', 'menu');
+      content.setAttribute('data-testid', 'composer-intelligence-picker-content');
+      (content as any).__reactFiber$test = { memoizedProps: { ...f.props,
+        composerIntelligencePickerState: { ...f.state, currentBucket: bucket,
+          currentSelection: f.selections[0]![bucket - 1] } }, return: null };
+      menu.append(content); doc.body.append(menu);
+      return { menu, content };
+    };
+    const stale = makePanel(2);
+    const model = 'gpt-5-6-thinking';
+    expect(await f.api.exactModelCurrent(model, 'high')).toBe(true);
+    if (mode === 'closed-panel') stale.content.setAttribute('data-state', 'closed');
+    if (mode === 'closed-menu') stale.menu.setAttribute('data-state', 'closed');
+    if (mode === 'hidden') stale.menu.hidden = true;
+    if (mode === 'css-hidden') stale.menu.style.visibility = 'hidden';
+    if (mode === 'authored') stale.menu.className = 'markdown';
+    const passive = await f.api.exactModelCurrent(model, 'high');
+    let live: ReturnType<typeof makePanel> | undefined;
+    trigger.addEventListener('keydown', event => {
+      if ((event as KeyboardEvent).key !== 'Enter') return;
+      event.stopImmediatePropagation();
+      live = makePanel(1);
+    }, true);
+    doc.addEventListener('keydown', event => {
+      if (event.key !== 'Escape' || !(event.target instanceof win.Node) || !live?.menu.contains(event.target)) return;
+      event.stopImmediatePropagation();
+      live.menu.remove();
+    }, true);
+    const trace = vi.fn();
+    const request = f.api.selectModelSettings(model, 'high', () => true, trace, undefined, true);
+    await vi.runAllTimersAsync();
+    const confirmed = await request;
+    expect({ passive, confirmed, preSend: await f.api.exactModelCurrent(model, 'high') })
+      .toEqual({ passive: false, confirmed: false, preSend: false });
+    expect(trace.mock.lastCall?.[0]).toMatchObject({ outcome: 'failed', before: { model, effort: 'medium' } });
+    expect(live?.menu.isConnected).toBe(false);
+    expect(stale.menu.isConnected).toBe(true);
+    expect(stale.content.hasAttribute('data-clf-selected-route')).toBe(false);
+    expect(f.api.visibleModelSelection()).toBeNull();
+  });
+it('does not use trigger-side exact proof while the live picker is ambiguous', async () => {
+  const f = fixture(), win = page.window, doc = win.document;
+  const model = 'gpt-5-6-thinking';
+  expect(await f.api.exactModelCurrent(model, 'high')).toBe(true);
+  for (let i = 0; i < 2; i++) {
+    const panel = doc.createElement('div');
+    panel.setAttribute('data-testid', 'composer-intelligence-picker-content');
+    doc.body.append(panel);
+  }
+  expect(await f.api.exactModelCurrent(model, 'high')).toBe(false);
+  expect(f.api.visibleModelSelection()).toBeNull();
+});
+
 it('observes direct Chrome selection with the picker closed and invalidates another route', async () => {
   const f = fixture();
   page.window.document.querySelector('[data-testid="composer-trailing-actions"]')!.removeAttribute('data-testid');
@@ -966,6 +1029,82 @@ it('observes Work grouping ids without changing exact execution ids or merging m
   expect(f.api.visibleModelSelection()).toBeNull();
   expect(f.actions).not.toHaveBeenCalled();
 });
+// The native Radix shell's Power row can expose a numeric thumb without
+// aria-keyshortcuts (steipete/oracle#518). The owner receives the arrow key;
+// neither its label nor the thumb alone confirms an execution model.
+it.each(['linked', 'retained', 'foreign', 'authored', 'ambiguous', 'disabled', 'wrong-index', 'stale-fiber', 'stale-thumb'] as const)(
+  'moves the shell Power slider only with matching native picker proof (%s)', async mode => {
+    vi.useFakeTimers();
+    const f = fixture(), { window: win } = page, doc = win.document;
+    const trigger = doc.querySelector('form button[aria-haspopup="menu"]')!;
+    trigger.id = 'native-intelligence-trigger';
+    trigger.setAttribute('data-codex-intelligence-trigger', 'true');
+    trigger.setAttribute('aria-expanded', 'false');
+    const powers = ['none', 'medium', 'high', 'xhigh', 'pro'].map((reasoningEffort, powerSettingIndex) => ({
+      model: powerSettingIndex === 0 ? 'gpt-6' : powerSettingIndex === 4 ? 'gpt-6-pro' : 'gpt-6-thinking',
+      modelLabel: powerSettingIndex === 4 ? 'GPT-6 Pro' : 'GPT-6', reasoningEffort, powerSettingIndex
+    }));
+    const props = { powerSelections: powers, selectedPowerSelection: powers[1],
+      modelListConfig: { options: [{ id: 'latest', label: 'Latest', selected: true }] } };
+    (trigger as any).__reactFiber$test = { memoizedProps: props, return: null };
+    const presses = vi.fn();
+    let opened: HTMLElement | null = null;
+    const retained = mode === 'retained' ? doc.createElement('div') : null;
+    if (retained) {
+      retained.setAttribute('role', 'menu');
+      retained.setAttribute('data-state', 'closed');
+      retained.setAttribute('aria-labelledby', trigger.id);
+      retained.innerHTML = '<div data-model-picker-view="simple"></div>';
+      doc.body.append(retained);
+    }
+    trigger.addEventListener('keydown', event => {
+      if ((event as KeyboardEvent).key !== 'Enter') return;
+      event.stopImmediatePropagation();
+      trigger.setAttribute('aria-expanded', 'true');
+      const menu = doc.createElement('div');
+      menu.setAttribute('role', 'menu');
+      menu.setAttribute('aria-labelledby', mode === 'foreign' ? 'different-trigger' : trigger.id);
+      menu.innerHTML = '<div data-model-picker-view="simple"><div role="menuitem" data-reasoning-slider="true" aria-describedby="power-status">' +
+        '<div data-model-picker-power-slider><div role="slider" aria-hidden="true" aria-valuemin="0" aria-valuemax="4" aria-valuenow="1"></div></div>' +
+        '</div></div><div id="power-status">Mittel, 2 von 5</div>';
+      const control = menu.querySelector('[data-reasoning-slider]')!, thumb = control.querySelector('[role="slider"]')!;
+      if (mode === 'ambiguous') control.after(control.cloneNode(true));
+      if (mode === 'authored') {
+        const quote = doc.createElement('div'); quote.className = 'markdown';
+        control.before(quote); quote.append(control);
+      }
+      if (mode === 'disabled') control.setAttribute('aria-disabled', 'true');
+      if (mode === 'wrong-index') thumb.setAttribute('aria-valuenow', '0');
+      control.addEventListener('keydown', key => {
+        if ((key as KeyboardEvent).key !== 'ArrowRight') return;
+        presses();
+        if (mode !== 'stale-thumb') thumb.setAttribute('aria-valuenow', '2');
+        if (mode !== 'stale-fiber') props.selectedPowerSelection = powers[2];
+      });
+      opened = menu;
+      doc.body.append(menu);
+    }, true);
+    doc.addEventListener('keydown', event => {
+      if (event.key === 'Escape') {
+        opened?.remove();
+        trigger.setAttribute('aria-expanded', 'false');
+      }
+    });
+    const report = vi.fn();
+    const request = f.api.selectModelSettings('gpt-6-thinking', 'high', () => true, report, undefined, true);
+    await vi.runAllTimersAsync();
+    const confirmed = mode === 'linked' || mode === 'retained';
+    expect(await request).toBe(confirmed);
+    expect(presses).toHaveBeenCalledTimes(confirmed || mode === 'stale-fiber' || mode === 'stale-thumb' ? 1 : 0);
+    if (mode !== 'stale-thumb') expect(await f.api.exactModelCurrent('gpt-6-thinking', 'high')).toBe(confirmed);
+    expect(doc.querySelector('[data-model-picker-view="simple"]')?.closest('[role="menu"]') ?? null).toBe(retained);
+    if (confirmed) {
+      expect(modelSelectionDiagnostic.parse(report.mock.lastCall?.[0])).toMatchObject({
+        outcome: 'confirmed', closed: true, selected: { model: 'gpt-6-thinking', effort: 'high' }
+      });
+    }
+  });
+
 it('retains the Chat max-to-xhigh mapping without a Work owner flag', async () => {
   const f = fixture();
   f.state.currentSelection.thinkingEffort = 'max';

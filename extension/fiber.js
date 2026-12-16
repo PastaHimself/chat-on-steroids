@@ -2865,6 +2865,19 @@
     } else root.removeAttribute('data-clf-temporary-page');
   }
 
+  const PICKER_PANEL = '[data-testid="composer-intelligence-picker-content"], [data-model-picker-view]';
+  const PICKER_STAMPS = ['data-clf-selected-model', 'data-clf-selected-effort', 'data-clf-selected-route'];
+  // Match the isolated world's native-panel boundary. Retained closed/hidden
+  // menus still own their old Fiber state; none can corroborate an exact Send.
+  function openPickerPanel(panel) {
+    if (!panel.isConnected || !panel.getClientRects().length || panel.getAttribute('data-state') === 'closed' ||
+        panel.closest(`${OWN_SURFACES},${TURN_SECTION},[data-turn-key],[data-message-author-role],.markdown,[data-markdown-text-style],[contenteditable],[hidden],[aria-hidden="true"],[inert],[role="menu"][data-state="closed"],[role="dialog"][data-state="closed"]`)) return false;
+    for (let node = panel; node; node = node.parentElement) {
+      const style = getComputedStyle(node);
+      if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') return false;
+    }
+    return true;
+  }
   /** Picker data is account-evaluated state, never a scraped English announcement.
    * Copy only selection metadata; no conversation, account object or callbacks cross worlds. */
   function pickerSnapshot(why) {
@@ -2886,19 +2899,25 @@
     const identified = specific.length === 1 ? specific[0] : candidates.length === 1 ? candidates[0] : null;
     const native = triggers.filter(trigger => trigger.matches(reported));
     const fallback = native.length === 1 ? native[0] : triggers.length === 1 ? triggers[0] : null;
-    const node = document.querySelector('[data-testid="composer-intelligence-picker-content"], [data-model-picker-view]') || identified?.node || fallback;
+    const panels = [...document.querySelectorAll(PICKER_PANEL)], active = panels.filter(openPickerPanel);
+    // Two active pickers are ambiguous even if one trigger is readable. With no
+    // active portal, only the present trigger can supply the closed-state proof.
+    const ambiguous = active.length > 1, node = ambiguous ? null : active[0] || identified?.node || fallback;
     let state = null;
-    try { state = identified?.picker || readPickerSnapshot(node, why); } catch { if (why) why.reason = 'no-owner'; /* Unknown state invalidates prior proof. */ }
-    // No picker button and no mounted picker: a Free account, the Work surface or a page still mounting, not a changed shape.
-    if (!state && why && !triggers.length && !node) why.reason = 'no-trigger';
+    try { if (!ambiguous) state = identified?.picker || readPickerSnapshot(node, why); }
+    catch { if (why) why.reason = 'no-owner'; /* Unknown state invalidates prior proof. */ }
+    // No picker button and no active picker: a Free account, the Work surface or a page still mounting.
+    if (why && ambiguous) why.reason = 'no-owner';
+    else if (!state && why && !triggers.length && !node) why.reason = 'no-trigger';
     const selected = state ? state.choices.find(choice => choice.bucket === state.currentBucket && choice.available)
       : (node && node === fallback ? closedPickerSelection(node) : null);
-    const provenTrigger = identified?.node || (selected && node === fallback ? fallback : null);
+    const provenTrigger = ambiguous ? null : identified?.node || (selected && node === fallback ? fallback : null);
     for (const trigger of triggers) {
       if (trigger !== provenTrigger) trigger.removeAttribute('data-clf-picker-route');
       else if (trigger.getAttribute('data-clf-picker-route') !== location.pathname) trigger.setAttribute('data-clf-picker-route', location.pathname);
-      if (trigger !== node) for (const attribute of ['data-clf-selected-model', 'data-clf-selected-effort', 'data-clf-selected-route']) trigger.removeAttribute(attribute);
+      if (trigger !== node) for (const attribute of PICKER_STAMPS) trigger.removeAttribute(attribute);
     }
+    for (const panel of panels) if (panel !== node) for (const attribute of PICKER_STAMPS) panel.removeAttribute(attribute);
     for (const [attribute, value] of [['data-clf-selected-model', selected?.id], ['data-clf-selected-effort', selected?.effort], ['data-clf-selected-route', selected && location.pathname]]) {
       if (!value) node?.removeAttribute(attribute);
       else if (node.getAttribute(attribute) !== value) node.setAttribute(attribute, value);

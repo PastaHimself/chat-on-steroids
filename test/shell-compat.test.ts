@@ -172,6 +172,22 @@ function firstMissingPicker(f: ReturnType<typeof fixture>) {
   });
 }
 
+function retainedPicker(f: ReturnType<typeof fixture>, state: 'hidden' | 'aria-hidden' | 'inert' | 'css-hidden' | 'closed' | 'open') {
+  const dialog = f.doc.createElement('div');
+  dialog.setAttribute('role', 'dialog');
+  if (state === 'aria-hidden') dialog.setAttribute(state, 'true');
+  else if (state === 'hidden' || state === 'inert') dialog.setAttribute(state, '');
+  else if (state === 'css-hidden') dialog.style.visibility = 'hidden';
+  else if (state === 'closed') dialog.setAttribute('data-state', 'closed');
+  // The retired top-level portal is earlier than the current shell picker.
+  // Its controls can still receive synthetic key events if targeted directly.
+  dialog.innerHTML = '<div role="menu"><div data-testid="composer-intelligence-picker-content"><div role="menuitem" aria-keyshortcuts="ArrowLeft ArrowRight"></div></div></div>';
+  const keys = vi.fn();
+  dialog.addEventListener('keydown', keys);
+  f.doc.body.prepend(dialog);
+  return { dialog, keys };
+}
+
 it('reads the real shell composer, messages and tools through existing contracts without a cache', async () => {
   const f = fixture();
   expect(f.api.composer()).toBe(f.doc.querySelector('[contenteditable]'));
@@ -1851,8 +1867,16 @@ it('still refuses an exchange whose user slot is ambiguous (#910)', () => {
   expect(f.api.turns()).toEqual([]);
 });
 
-it.each([false, true])('bootstraps a shell worker with literal instructions and the exact native conversation (cold=%s)', async cold => {
+it.each([{ cold: false, stale: false }, { cold: true, stale: false }, { cold: true, stale: true }])(
+  'bootstraps a shell worker with literal instructions and the exact native conversation (cold=$cold, stale=$stale)', async ({ cold, stale }) => {
   const f = fixture(), edit = editing(f), commandId = 'shell-worker-command';
+  const retained = stale ? retainedPicker(f, 'inert') : null;
+  if (stale) {
+    const instant = { model: 'gpt-6', modelLabel: 'GPT-6', reasoningEffort: 'none', powerSettingIndex: 0 };
+    const medium = { model: 'gpt-6-thinking', modelLabel: 'GPT-6', reasoningEffort: 'medium', powerSettingIndex: 1 };
+    f.selections[0]!.splice(0, 2, instant, medium);
+    f.props.selectedLabelCandidate = medium;
+  }
   const options = f.props.modelListConfig;
   const missing = cold ? firstMissingPicker(f) : null;
   if (cold) f.props.modelListConfig = null;
@@ -1864,8 +1888,12 @@ it.each([false, true])('bootstraps a shell worker with literal instructions and 
     event.preventDefault(); submitted.push(edit.serialize()); addExchange(f, 4, submitted[0]!); edit.box.replaceChildren();
     f.win.history.pushState({}, '', `/c/${THREAD}`);
   });
-  const recording = recorder(f, { redeem: () => ({ ok: true, command: { id: commandId, type: 'worker', text,
-    agent: 'worker-1', model: 'gpt-5-6-thinking', reasoningEffort: 'high' } }) });
+  const recording = recorder(f, {
+    redeem: () => ({ ok: true, command: { id: commandId, type: 'worker', text,
+      agent: 'worker-1', ...(stale ? { model: 'gpt-6', reasoningEffort: 'none', exactModel: true }
+        : { model: 'gpt-5-6-thinking', reasoningEffort: 'high' }) } }),
+    command_step: message => ({ ok: true, instantAuthorized: message.instantPermit === true })
+  });
   if (missing) {
     await missing; expect(submitted).toEqual([]);
     f.props.modelListConfig = options; f.trigger.setAttribute('data-state', 'closed');
@@ -1874,6 +1902,12 @@ it.each([false, true])('bootstraps a shell worker with literal instructions and 
   await vi.waitFor(() => expect(r.sent).toContainEqual(expect.objectContaining({ type: 'ack', id: commandId, status: 'sent', conversationId: THREAD, agent: 'worker-1' })), { timeout: 5000 });
   expect(submitted).toEqual([text]);
   expect(r.sent.filter(m => m.type === 'ack' && m.status === 'failed')).toEqual([]);
+  expect(r.sent.filter(m => m.type === 'command_step' && m.instantPermit)).toHaveLength(stale ? 1 : 0);
+  if (retained) {
+    expect(retained.keys).not.toHaveBeenCalled();
+    expect(retained.dialog.isConnected).toBe(true);
+    expect(f.trigger.getAttribute('data-selected-reasoning-effort')).toBe('none');
+  }
   (f.win as any).__CLF_CONTENT_RECORDER__.stop();
 }, 10000);
 
@@ -2226,6 +2260,112 @@ it.each(['ready', 'cancelled', 'missing'] as const)('waits for the shell picker 
     expect(vi.getTimerCount()).toBe(0);
   } finally { vi.useRealTimers(); }
 });
+it.each(['hidden', 'aria-hidden', 'inert', 'css-hidden'] as const)('opens the actual native picker behind an inactive retained portal (%s)', async state => {
+  vi.useFakeTimers();
+  try {
+    const f = fixture(), retained = retainedPicker(f, state);
+    const enters = vi.fn();
+    f.trigger.addEventListener('keydown', enters);
+    const selection = f.api.selectModelSettings('gpt-5-6-thinking', 'high', () => true, undefined, undefined, true);
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(await selection).toBe(true);
+    expect(enters).toHaveBeenCalledTimes(1);
+    expect(f.actions.mock.calls).toEqual([['effort']]);
+    expect(f.trigger.getAttribute('data-selected-reasoning-effort')).toBe('high');
+    expect(f.doc.querySelector('[data-model-picker-view]')).toBeNull();
+    expect(retained.keys).not.toHaveBeenCalled();
+    expect(retained.dialog.isConnected).toBe(true);
+    expect(f.doc.querySelector('style')).toBeNull();
+  } finally { vi.useRealTimers(); }
+});
+
+it('navigates and closes the actual native picker behind a retained closed dialog', async () => {
+  vi.useFakeTimers();
+  try {
+    const f = fixture(), retained = retainedPicker(f, 'closed');
+    f.trigger.dispatchEvent(new f.win.KeyboardEvent('keydown', { key: 'Enter' }));
+    const enters = vi.fn();
+    f.trigger.addEventListener('keydown', enters);
+    const panel = f.doc.querySelector('[data-model-picker-view]')!;
+    const dialog = f.doc.createElement('div');
+    dialog.setAttribute('role', 'dialog'); dialog.tabIndex = -1;
+    f.doc.body.append(dialog); dialog.append(panel); dialog.focus();
+    const escapes = vi.fn();
+    dialog.addEventListener('keydown', event => {
+      if (event.key === 'Escape') { escapes(); f.win.setTimeout(() => dialog.remove(), 30); }
+    });
+    const selection = f.api.selectModelSettings('future-pro', 'pro', () => true, undefined, undefined, true);
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(await selection).toBe(true);
+    expect(f.actions.mock.calls).toEqual([['version'], ['effort']]);
+    expect(enters).not.toHaveBeenCalled();
+    expect(escapes).toHaveBeenCalledTimes(1);
+    expect(dialog.isConnected).toBe(false);
+    expect(retained.keys).not.toHaveBeenCalled();
+    expect(retained.dialog.isConnected).toBe(true);
+  } finally { vi.useRealTimers(); }
+});
+
+it('ignores a picker-looking portal inside authored chat content while discovering native versions', async () => {
+  const f = fixture(), retained = retainedPicker(f, 'open');
+  const message = f.doc.querySelector('[data-markdown-text-style="assistant-message"]')!;
+  message.append(retained.dialog);
+  const discovered = await f.api.inspectModelSettings();
+  expect(discovered?.map((model: any) => model.id)).toEqual(['gpt-5-6-thinking', 'future-thinking', 'future-pro']);
+  expect(f.trigger.getAttribute('data-selected-reasoning-effort')).toBe('medium');
+  expect(retained.keys).not.toHaveBeenCalled();
+  expect(message.contains(retained.dialog)).toBe(true);
+  expect(f.doc.querySelector('[data-model-picker-view]')).toBeNull();
+});
+
+it('does not close a different visible portal that replaces the owned native picker during selection', async () => {
+  const f = fixture(), escapes = vi.fn();
+  f.doc.addEventListener('keydown', event => { if (event.key === 'Escape') escapes(); });
+  let replacement: ReturnType<typeof retainedPicker>;
+  f.actions.mockImplementation(action => {
+    if (action !== 'effort') return;
+    queueMicrotask(() => {
+      f.doc.querySelector('[data-model-picker-view]')!.remove();
+      replacement = retainedPicker(f, 'open');
+    });
+  });
+  expect(await f.api.selectModelSettings('gpt-5-6-thinking', 'high', () => true, undefined, undefined, true)).toBe(false);
+  expect(f.actions.mock.calls).toEqual([['effort']]);
+  expect(escapes).not.toHaveBeenCalled();
+  expect(replacement!.keys).not.toHaveBeenCalled();
+  expect(replacement!.dialog.isConnected).toBe(true);
+  expect(f.doc.querySelector('style')).toBeNull();
+});
+
+it.each(['initial', 'during-open'] as const)('does not navigate either of two visible native pickers (%s)', async when => {
+  vi.useFakeTimers();
+  try {
+    const f = fixture();
+    const enters = vi.fn(), clicks = vi.fn(), escapes = vi.fn();
+    f.trigger.addEventListener('click', clicks);
+    f.doc.addEventListener('keydown', event => { if (event.key === 'Escape') escapes(); });
+    let retained: ReturnType<typeof retainedPicker>;
+    if (when === 'initial') {
+      f.trigger.dispatchEvent(new f.win.KeyboardEvent('keydown', { key: 'Enter' }));
+      retained = retainedPicker(f, 'open');
+    } else {
+      f.trigger.addEventListener('keydown', event => { if (event.key === 'Enter') retained = retainedPicker(f, 'open'); }, { once: true });
+    }
+    f.trigger.addEventListener('keydown', enters);
+    const selection = f.api.selectModelSettings('gpt-5-6-thinking', 'high', () => true, undefined, undefined, true);
+    await vi.advanceTimersByTimeAsync(when === 'initial' ? 100 : 12_000);
+    expect(await selection).toBe(false);
+    expect(enters).toHaveBeenCalledTimes(when === 'initial' ? 0 : 1);
+    expect(clicks).not.toHaveBeenCalled();
+    expect(escapes).not.toHaveBeenCalled();
+    expect(f.actions).not.toHaveBeenCalled();
+    expect(retained!.keys).not.toHaveBeenCalled();
+    expect(retained!.dialog.isConnected).toBe(true);
+    expect(f.doc.querySelector('[data-model-picker-view]')).not.toBeNull();
+    expect(f.doc.querySelector('style')).toBeNull();
+  } finally { vi.useRealTimers(); }
+});
+
 it.each(['duplicate-version', 'duplicate-bucket', 'contradictory-selection', 'unknown-effort', 'disabled'])('rejects unknown/ambiguous picker evidence: %s', async mode => {
   const f = fixture();
   if (mode === 'duplicate-version') f.versions[1]!.selected = true;

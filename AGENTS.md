@@ -3385,6 +3385,13 @@ A visible option, an English label, a remembered release name or “Upgrade requ
 entitlement. Do not enumerate every model × effort or create helper tabs to compensate for an
 uncertain catalog. Exact family rules live in `shared/chat-models.ts`.
 
+Picker actions and open-panel evidence use a single visible native picker. A retained closing,
+hidden, or inert portal is neither a key target nor selection proof. If two visible panels could
+own the action, stop rather than choosing one by DOM order. The Power slider variant without
+`aria-keyshortcuts` must be linked to the route-owned trigger; its numeric position corroborates
+rather than replaces the account-evaluated lane readback. Instant requires its exact pair before
+Send and does not substitute a different model when confirmation fails.
+
 Model-selection diagnostics (#2085) are observation only. `selectModelSettings` retains its boolean
 result and three-argument callers; an optional fourth callback reports bounded phase snapshots from
 existing reads (no new UI operations). Bootstrap forwards them as optional `modelSelection` on
