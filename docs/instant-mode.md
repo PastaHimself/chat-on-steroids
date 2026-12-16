@@ -14,7 +14,10 @@ Instant worker. You do not have to type the next message after every step.
   reasoning level other than Instant. This command uses a separate ChatGPT planner
   even if ordinary plan generation uses an API provider. Your account also needs
   an Instant choice in the model picker. Refresh models if the list is missing.
-- Open an existing main chat, not a worker or a blank new chat. Use plain text
+- Use **Normal → Instant** in the composer’s mode menu, or type `/instant`.
+  On the blank new-chat screen, choose an existing main chat in the dialog.
+  If there are none yet, send a normal message first to create one. Worker and
+  helper chats can’t own an Instant run. Use plain text
   without attachments, skills or message edits. For file tasks, use an approved
   project folder. Instant is unavailable with app-wide **Read-only** mode or
   **Isolate new workers in Git worktrees**. Keep those protections if you need them.

@@ -1301,3 +1301,63 @@ it('discards pending in-memory notification and detail timers on simulated resta
   await vi.waitFor(() => expect(restarted.w.document.getElementById('timeline')?.textContent).toContain('Persisted after crash'), { timeout: 1200 });
   expect(newReads.length).toBeGreaterThanOrEqual(1);
 });
+
+it('opens Instant from Normal on a blank composer without sending or clearing either draft', async () => {
+  const html = await fs.readFile(path.join(process.cwd(), 'src', 'renderer', 'index.html'), 'utf8');
+  dom = new JSDOM(html, { url: 'https://local.test/', pretendToBeVisual: true });
+  const w = dom.window;
+  Object.assign(globalThis, {
+    window: w, document: w.document, Event: w.Event, HTMLElement: w.HTMLElement, Element: w.Element,
+    Node: w.Node, DocumentFragment: w.DocumentFragment, HTMLInputElement: w.HTMLInputElement,
+    HTMLSelectElement: w.HTMLSelectElement, HTMLTextAreaElement: w.HTMLTextAreaElement, HTMLButtonElement: w.HTMLButtonElement
+  });
+  w.HTMLElement.prototype.scrollIntoView = () => {};
+  const main = summary('instant-main', 20_000, 1);
+  const unsent = { ...summary('instant-unsent', 20_001, 0), conversationId: null };
+  const ok = (data: unknown) => Promise.resolve({ ok: true as const, data });
+  const sendInput = vi.fn(() => ok(null)), instantPlan = vi.fn(() => ok(null)), instantStatus = vi.fn(() => ok(null));
+  const api = new Proxy({
+    sendInput, instantPlan, instantStatus,
+    listSessions: () => ok({ sessions: [unsent, main], activeId: main.id, pressure: [], total: 2, nextCursor: null }),
+    getSession: () => ok({ summary: main, events: [], total: 0 }),
+    listInputs: () => ok([])
+  }, { get(target, prop) { return prop in target ? Reflect.get(target, prop) : () => ok(null); } });
+  Object.defineProperty(w, 'api', { value: api, configurable: true });
+
+  const chat = await import('../src/renderer/chat.js');
+  chat.initChat({ save: async () => true, state: () => ({ config: {
+    ui: { developerMode: true }, multiAgent: { enabled: true, maxWorkers: 2 },
+    sessions: { record: true, limitTokens: 533000 }, compaction: { auto: false }
+  } }) as any });
+  chat.chatVisible(true);
+  await vi.waitFor(() => expect(w.document.querySelector('[data-id="instant-main"]')).not.toBeNull());
+  const $ = <T extends HTMLElement>(id: string) => w.document.getElementById(id) as T;
+  const input = $<HTMLTextAreaElement>('chatInput');
+  input.value = 'Draft from New Chat';
+  input.dispatchEvent(new w.Event('input', { bubbles: true }));
+  w.document.querySelector<HTMLElement>('#composerSettings > summary')!.click();
+  $<HTMLButtonElement>('composerInstant').click();
+  expect($<HTMLDialogElement>('instantChatPicker').open).toBe(true);
+  const target = $<HTMLSelectElement>('instantChatTarget');
+  expect([...target.options].map(option => option.value)).toEqual(['', main.id]);
+  expect($<HTMLButtonElement>('instantChatPickerContinue').disabled).toBe(true);
+  target.value = main.id;
+  target.dispatchEvent(new w.Event('change'));
+  $<HTMLButtonElement>('instantChatPickerContinue').click();
+  expect($<HTMLDialogElement>('instantChatPicker').open).toBe(false);
+  expect($<HTMLDialogElement>('instantDialog').open).toBe(true);
+  expect($<HTMLTextAreaElement>('instantIdea').value).toBe('Draft from New Chat');
+  expect(input.value).toBe('');
+  expect(instantStatus).toHaveBeenCalledWith(main.id);
+  expect(instantPlan).not.toHaveBeenCalled();
+  expect(sendInput).not.toHaveBeenCalled();
+
+  $<HTMLButtonElement>('instantClose').click();
+  input.value = 'Draft already in the main chat';
+  input.dispatchEvent(new w.Event('input', { bubbles: true }));
+  $<HTMLButtonElement>('composerInstant').click();
+  expect($<HTMLDialogElement>('instantChatPicker').open).toBe(false);
+  expect($<HTMLTextAreaElement>('instantIdea').value).toBe('Draft already in the main chat');
+  expect(input.value).toBe('Draft already in the main chat');
+  expect(sendInput).not.toHaveBeenCalled();
+});

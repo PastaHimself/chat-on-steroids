@@ -1551,11 +1551,14 @@
                   <details class="composer-menu" id="composerSettings">
                     <summary title="Chat mode"><i id="composerModeIcon" class="ico ph ph-chat-circle" aria-hidden="true"></i><span id="composerModeLabel">Normal</span><svg class="disclosure-chevron dropdown-chevron picker-chevron" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M6 3.5 10.5 8 6 12.5"></path></svg></summary>
                     <div class="composer-popover">
-                      <div class="automation-switch" id="automationSwitch" role="radiogroup" aria-label="Chat mode">
+                      <div class="automation-switch" id="automationSwitch">
+                        <div class="mode-radio-group" role="radiogroup" aria-label="Chat mode">
                         <button type="button" role="radio" aria-checked="true" data-mode="off"><i class="ico ph ph-chat-circle" aria-hidden="true"></i><span class="mode-copy"><span>Normal</span><small>One request, without automatic continuation.</small></span><i class="ico ph ph-check mode-check" aria-hidden="true"></i></button>
                         <div class="mode-option"><button type="button" role="radio" aria-checked="false" data-mode="goal"><i class="ico ph ph-target" aria-hidden="true"></i><span class="mode-copy"><span>Goal</span><small>Continue until this objective is satisfied.</small></span><i class="ico ph ph-check mode-check" aria-hidden="true"></i></button><button type="button" class="mode-edit" data-edit-mode="goal" data-keep-menu="true" aria-label="Edit task" title="Edit task"><i class="ico ph ph-pencil-simple" aria-hidden="true"></i></button></div>
                         <div class="mode-option"><button type="button" role="radio" aria-checked="false" data-mode="loop"><i class="ico ph ph-arrows-clockwise" aria-hidden="true"></i><span class="mode-copy"><span>Loop</span><small>Keep working within the brief until paused.</small></span><i class="ico ph ph-check mode-check" aria-hidden="true"></i></button><button type="button" class="mode-edit" data-edit-mode="loop" data-keep-menu="true" aria-label="Edit task" title="Edit task"><i class="ico ph ph-pencil-simple" aria-hidden="true"></i></button></div>
-                        </div><select hidden id="chatAutomation" aria-label="Chat automation"><option value="off">Off</option><option value="goal">Goal</option><option value="loop">Loop</option></select>
+                        </div>
+                        <button id="composerInstant" type="button" aria-haspopup="dialog"><i class="ico ph ph-lightning" aria-hidden="true"></i><span class="mode-copy"><span>Instant</span><small>Plan a task and hand it to Instant workers.</small></span></button>
+                      </div><select hidden id="chatAutomation" aria-label="Chat automation"><option value="off">Off</option><option value="goal">Goal</option><option value="loop">Loop</option></select>
                       <label id="loopDeliveryRow" hidden>When to continue<select id="loopDelivery"><option value="finish">Session Finish only</option><option value="after-turn">Also after the turn</option></select></label>
               <div id="sessionControls" hidden>
                 <div class="session-controls-menu">
@@ -1712,6 +1715,18 @@
       </form>
     </dialog>
     <!-- #1826 (Haz's review): one schedule per chat, set from its ⋯ menu. Missed runs are skipped unless caught up. -->
+    <dialog class="plugin-dialog schedule-dialog" id="instantChatPicker" aria-labelledby="instantChatPickerTitle">
+      <div class="plugin-dialog-head"><h2 id="instantChatPickerTitle">Choose a chat for Instant</h2></div>
+      <div class="plugin-dialog-body">
+        <p id="instantChatPickerHint">Instant runs from a main chat. Choosing a chat doesn’t send a message.</p>
+        <label id="instantChatPickerField" class="plugin-field" for="instantChatTarget"><span>Chat</span><select id="instantChatTarget"></select></label>
+        <p id="instantChatPickerEmpty" hidden>No main chats are available here. Open a main chat from the sidebar, or send a normal message to create one.</p>
+      </div>
+      <div class="pet-delete-actions">
+        <button id="instantChatPickerCancel" type="button" class="btn">Cancel</button>
+        <button id="instantChatPickerContinue" type="button" class="btn btn-solid">Continue</button>
+      </div>
+    </dialog>
     <dialog class="plugin-dialog schedule-dialog instant-dialog" id="instantDialog" aria-labelledby="instantTitle">
       <div class="plugin-dialog-head"><h2 id="instantTitle">Instant</h2><button class="btn" id="instantClose" type="button">Close</button></div>
       <div class="plugin-dialog-body">

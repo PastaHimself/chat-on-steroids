@@ -194,3 +194,26 @@ it('refuses to show results for a different session and requires an explicit ret
   expect(api.instantPlan).not.toHaveBeenCalled();
   expect(api.instantStart).not.toHaveBeenCalled();
 });
+
+it('requires a new chat selection if the displayed target moves before continuing', async () => {
+  const { initInstantChatPicker } = await import('../src/renderer/instant-chat-picker.js');
+  const picker = initInstantChatPicker(), choose = vi.fn();
+  const chat = { id: 'existing', title: '<em>Existing</em>', conversationId: 'original', projectId: 'project', origin: null };
+  let candidates = [chat, { ...chat, id: 'no-native-conversation', conversationId: null }];
+  picker.open(() => candidates, choose);
+  const target = $<HTMLSelectElement>('ChatTarget');
+  const next = $<HTMLButtonElement>('ChatPickerContinue');
+  expect(target.querySelector('em')).toBeNull();
+  expect([...target.options].map(row => row.value)).toEqual(['', 'existing']);
+  change('ChatTarget', 'existing');
+  target.dispatchEvent(new dom.window.Event('change'));
+  candidates = [{ ...chat, conversationId: 'changed' }];
+  next.click();
+  expect(choose).not.toHaveBeenCalled();
+  expect(next.disabled).toBe(true);
+  target.value = 'existing';
+  target.dispatchEvent(new dom.window.Event('change'));
+  next.click();
+  expect(choose).toHaveBeenCalledOnce();
+  expect(choose).toHaveBeenCalledWith(candidates[0]);
+});

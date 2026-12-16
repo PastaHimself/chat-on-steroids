@@ -132,6 +132,7 @@ import { createChatgptProjectPicker } from './chatgpt-project-picker.js';
 import { openRelatedFolders } from './related-folders-dialog.js';
 import { initScheduleDialog } from './schedule-dialog.js';
 import { initInstantDialog } from './instant-dialog.js';
+import { initInstantChatPicker, instantMainChat } from './instant-chat-picker.js';
 import { nextRunAfter, sameLocalDay, type ScheduleRepeat } from '../shared/schedule.js';
 import { localToolDetail, localToolMetric, localToolTitle } from './tool-titles.js';
 
@@ -196,6 +197,7 @@ let selectedId: string | null = null;
 /** #1826: the chat's schedule dialog, opened from its ⋯ menu and its schedule line. */
 let scheduleDialog: { open(sessionId: string, draft: string): Promise<void> } | null = null;
 let instantDialog: ReturnType<typeof initInstantDialog> | null = null;
+let instantChatPicker: ReturnType<typeof initInstantChatPicker> | null = null;
 let newChatSelected = true;
 let selectedProjectId: string | null = null;
 /** Branch in new chat (#482): the reply the new chat being written will branch from, if any. */
@@ -1545,12 +1547,26 @@ async function triggerCompaction(focus?: string): Promise<boolean> {
 /** /instant owns text only. Keep the source draft until main accepts this exact plan. */
 function openInstant(idea: string): void {
   const chat = openChatSummary();
-  if (!chat || chat.origin?.kind === 'worker' || chat.origin?.kind === 'helper') { toast(t('Open an existing main chat to use Instant.')); return; }
+  if (chat && !instantMainChat(chat)) { toast(t('Open an existing main chat to use Instant.')); return; }
   const input = $<HTMLTextAreaElement>('chatInput'), source = input.value, owner = composerDraftOwner();
   if (editingQuestion || taskPlans.has(owner.key) || imageDrafts.get(owner.key)?.length || authoredComposerText() !== source) {
     toast(t('Instant needs a plain text draft without attachments, skills, plans or message edits.')); return;
   }
   skillPicker?.close();
+  if (!chat) {
+    const selection = selectionGeneration;
+    const project = selectedProjectId;
+    const candidates = () => selection === selectionGeneration && ownsComposerDraft(owner) && selectedProjectId === project &&
+      authoredComposerText() === source && !imageDrafts.get(owner.key)?.length
+      ? sessions.filter(row => instantMainChat(row) && (!project || projectGroup(row.projectId) === project)) : [];
+    instantChatPicker?.open(candidates, target => {
+      // Switch by the visibly chosen chat, never by a guessed active conversation. Leave both
+      // composers intact: the idea parked here is a copy, not the target composer's own draft.
+      selectSession(target.id);
+      instantDialog?.open(target.id, target.projectId ?? null, { idea: idea.trim(), consumed() {} });
+    });
+    return;
+  }
   instantDialog?.open(chat.id, chat.projectId ?? null, {
     idea: idea.trim(),
     consumed() {
@@ -10640,6 +10656,12 @@ export function initChat(next: Deps): void {
     $<HTMLSelectElement>('sendMode').value = button.dataset.delivery!;
     paintDeliveryControls();
   });
+  $('composerInstant').addEventListener('click', () => {
+    $('composerSettings').querySelector<HTMLElement>('summary')!.focus();
+    $<HTMLDetailsElement>('composerSettings').open = false;
+    const input = $<HTMLTextAreaElement>('chatInput');
+    openInstant(input.value.replace(/^\s*\/instant(?=\s|$)/i, ''));
+  });
   $('automationSwitch').addEventListener('click', (event) => {
     const edit = (event.target as HTMLElement).closest<HTMLButtonElement>('[data-edit-mode]');
     if (edit) {
@@ -10983,9 +11005,10 @@ export function initChat(next: Deps): void {
   // The composer's Share a folder means a folder on this computer: straight to the picker.
   $('composerFolder').addEventListener('click', () => void addLocalProject());
   scheduleDialog = initScheduleDialog(api, () => void paintScheduleLine());
+  instantChatPicker = initInstantChatPicker();
   instantDialog = initInstantDialog(api, () => {
     const config = deps.state()?.config;
-    if (!config?.multiAgent.enabled) {
+    if (!config?.multiAgent?.enabled) {
       const path = [t('Settings'), t('Workspace'), t('Permissions')].join(' → ');
       return t('Turn on Sub-agents in {0}, then reopen Instant.', [path]);
     }
