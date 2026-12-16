@@ -217,6 +217,22 @@ it.each([['xhigh', 11], ['medium', 10]] as const)('selects the nearest offered e
   expect(await f.api.selectModelSettings('future-model', effort), `${effort} refused instead of rounded`).toBe(true);
   expect(f.state.currentBucket).toBe(bucket);
 });
+it('requires the exact offered model and lane for Instant-mode workers and planners', async () => {
+  const f = fixture();
+  const exact = (model: string | null, effort: string | null) =>
+    f.api.selectModelSettings(model, effort, () => true, undefined, undefined, true);
+  expect(f.api.supportsStrictModelSelection).toBe(true);
+  expect(await exact('future-model', 'none')).toBe(false); // nearest effort is low, not Instant
+  expect(await exact('future-model', 'high')).toBe(false);
+  expect(await exact('Neues Modell', 'low')).toBe(false); // display label is not an execution id
+  expect(await exact(null, 'high')).toBe(false);
+  expect(await exact('future-model', null)).toBe(false);
+  expect(f.state.currentBucket).toBe(2);
+  expect(await exact('future-model', 'low')).toBe(true);
+  expect(await f.api.exactModelCurrent('future-model', 'low')).toBe(true);
+  expect(await f.api.exactModelCurrent('future-model', 'none')).toBe(false);
+  expect(f.state.currentBucket).toBe(10);
+});
 // CodeRabbit on #1972: an effort-only request (a wake keeps the chat's model) never moves to another
 // model that happens to offer that effort; it rounds within the current model.
 it('keeps an effort-only request on the current model', async () => {

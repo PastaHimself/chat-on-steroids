@@ -1,3 +1,5 @@
+import { instantController, requestInstantPump, startInstantRuntime } from './instant-runtime.js';
+import { instantControlRequestSchema, instantDraftRequestSchema, instantStartRequestSchema } from './instant-controller.js';
 import { appBrand } from './app-brand.js';
 import { conversationIdFromChatUrl } from '../shared/chat-url.js';
 import { registerAgentOutputIpc } from './agent-output-ipc.js';
@@ -847,6 +849,20 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   registerWorkspaceTerminalIpc(getWindow);
   registerAgentOutputIpc(getWindow);
   registerDictationIpc(getWindow);
+  handle('instant:plan', async payload => instantController.draft(instantDraftRequestSchema.parse(payload)));
+  handle('instant:start', async payload => {
+    const run = await instantController.start(instantStartRequestSchema.parse(payload));
+    requestInstantPump();
+    return run;
+  });
+  handle('instant:status', async payload => instantController.status(z.string().min(1).max(128).parse(payload)));
+  handle('instant:control', async payload => {
+    const run = await instantController.control(instantControlRequestSchema.parse(payload));
+    requestInstantPump();
+    return run;
+  });
+  startInstantRuntime();
+
   // The renderer owns the live draft references; the outbox owns admitted input.
   // Look up the latest draft references at prune time, including after a native picker or SFTP wait.
   const draftAttachments = new WeakMap<IpcMainInvokeEvent['sender'], Set<string>>();

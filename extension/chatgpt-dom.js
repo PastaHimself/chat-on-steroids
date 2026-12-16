@@ -4237,7 +4237,7 @@ var CLF_DOM = (() => {
     }
     return [...byFamily].slice(0, 6).map(([key, efforts]) => `${String(key).slice(0, 24)}:${[...efforts].join('/')}`).join(' ').slice(0, 160);
   }, '');
-  async function selectModelSettings(model, effort, stillCurrent = () => true, diagnostic, onCatalog) {
+  async function selectModelSettings(model, effort, stillCurrent = () => true, diagnostic, onCatalog, exact = false) {
     modelSelectionWhy = '';
     const started = Date.now(), pair = choice => choice ? { model: choice.id, effort: choice.effort } : null;
     const trace = { attempt: 1, phase: 'passive', outcome: 'pending', failure: null, failedPhase: null, failedVersion: null,
@@ -4280,6 +4280,9 @@ var CLF_DOM = (() => {
     };
     let result = false, discovered = null;
     const choose = async () => {
+      // Instant-mode submissions name an observed native family and effort, not a preference
+      // that an older picker label or a neighbouring reasoning tier may satisfy.
+      if (exact && (!model || !effort)) return selectionFailed('an exact model and effort are required', 'not-offered');
       if (!model && !effort) return true;
       let nativeOwned = nativeReasoningOwned();
       // The page's own picker state, read without opening anything. A worker tab opens with its model
@@ -4343,7 +4346,7 @@ var CLF_DOM = (() => {
         // An unreadable current model offers nothing, so the request stays unconfirmed.
         const modelRank = choice => !model ? (current?.familyId && choice.familyId === current.familyId ? 2 : 0)
           : choice.familyId === model || choice.id === model ? 2
-          : name && normalizeModelLabel(choice.familyLabel) === name ? 1 : 0;
+          : !exact && name && normalizeModelLabel(choice.familyLabel) === name ? 1 : 0;
         // Every available choice of the requested model, read once across versions, so the effort
         // can be resolved against what the account actually offers before anything is moved.
         const offered = [], seen = [], skipped = [];
@@ -4405,7 +4408,7 @@ var CLF_DOM = (() => {
         if (skipped.length && !offered.length) return unreadable();
         phase('resolve');
         let wantedEffort = effort;
-        if (effort && offered.length && !offered.some(entry => entry.choice.effort === effort)) {
+        if (!exact && effort && offered.length && !offered.some(entry => entry.choice.effort === effort)) {
           if (skipped.length) return unreadable();
           const ladder = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
           const target = ladder.indexOf(effort);
@@ -4854,6 +4857,14 @@ var CLF_DOM = (() => {
     pluginInstalledButtons,
     pluginManagementIdle,
     selectModelSettings,
+    supportsStrictModelSelection: true,
+    // Passive proof after draft insertion. Never move a picker under a ready Send button.
+    async exactModelCurrent(model, effort) {
+      const picker = await readPickerState();
+      const choice = picker?.choices.find(item => item.bucket === picker.currentBucket);
+      return !!model && !!effort && !!choice?.available && (choice.id === model || choice.familyId === model) &&
+        choice.effort === effort && nativeReasoningMatches(effort, nativeReasoningOwned());
+    },
     modelSelectionFailure: () => modelSelectionWhy,
     temporaryChatReady: () => safe(() => {
       // The page's own state, where a mounted turn has published it. The glyph below is the only

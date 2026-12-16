@@ -131,6 +131,7 @@ import { initFeedbackDialog } from './feedback-dialog.js';
 import { createChatgptProjectPicker } from './chatgpt-project-picker.js';
 import { openRelatedFolders } from './related-folders-dialog.js';
 import { initScheduleDialog } from './schedule-dialog.js';
+import { initInstantDialog } from './instant-dialog.js';
 import { nextRunAfter, sameLocalDay, type ScheduleRepeat } from '../shared/schedule.js';
 import { localToolDetail, localToolMetric, localToolTitle } from './tool-titles.js';
 
@@ -194,6 +195,7 @@ let activeId: string | null = null;
 let selectedId: string | null = null;
 /** #1826: the chat's schedule dialog, opened from its ⋯ menu and its schedule line. */
 let scheduleDialog: { open(sessionId: string, draft: string): Promise<void> } | null = null;
+let instantDialog: ReturnType<typeof initInstantDialog> | null = null;
 let newChatSelected = true;
 let selectedProjectId: string | null = null;
 /** Branch in new chat (#482): the reply the new chat being written will branch from, if any. */
@@ -1540,8 +1542,28 @@ async function triggerCompaction(focus?: string): Promise<boolean> {
   }
 }
 
+/** /instant owns text only. Keep the source draft until main accepts this exact plan. */
+function openInstant(idea: string): void {
+  const chat = openChatSummary();
+  if (!chat || chat.origin?.kind === 'worker' || chat.origin?.kind === 'helper') { toast(t('Open an existing main chat to use Instant.')); return; }
+  const input = $<HTMLTextAreaElement>('chatInput'), source = input.value, owner = composerDraftOwner();
+  if (editingQuestion || taskPlans.has(owner.key) || imageDrafts.get(owner.key)?.length || authoredComposerText() !== source) {
+    toast(t('Instant needs a plain text draft without attachments, skills, plans or message edits.')); return;
+  }
+  skillPicker?.close();
+  instantDialog?.open(chat.id, chat.projectId ?? null, {
+    idea: idea.trim(),
+    consumed() {
+      if (!ownsComposerDraft(owner) || authoredComposerText() !== source || imageDrafts.get(owner.key)?.length) return;
+      replaceComposerDraft(); inputDrafts.delete(owner.key); input.value = ''; skillPicker?.restore();
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+  });
+}
+
 /** What a slash command does, picked from the composer menu or typed at the start of a message. */
 function runComposerCommand(name: string): void {
+  if (name === 'instant') { openInstant($<HTMLTextAreaElement>('chatInput').value); return; }
   if (name === 'plan') { $('createPlan').click(); return; }
   if (name === 'compact') { $('compactSession').click(); return; }
   if (name === 'goal' || name === 'loop') {
@@ -1567,6 +1589,14 @@ async function sendTypedCommand(controlAction: boolean, delivery?: 'auto' | 'aft
   const library = known ? await run(api.skillLibrary({ sessionId: selectedId, projectId: selectedLocalProject()?.id ?? selectedProjectId })) : null;
   // Another chat opened or the draft changed while the Skills loaded: this command was typed for neither.
   if (known && (selection !== selectionGeneration || input.value !== draft)) return;
+  if (typed && name === 'instant') {
+    // A failed collision check must not turn a task for review into a normal send.
+    if (!library) return;
+    if (library.skills.some(skill => skill.id === name)) {
+      toast(t('Choose Instant from the menu, or type /prompt instant to use the skill.')); return;
+    }
+    openInstant(draft.slice(typed[0].length)); return;
+  }
   if (!typed || !known || !library || library.skills.some(skill => skill.id === name)) {
     if (taskPlans.has(draftKey())) { if (!$('createPlan').dataset.busy) void createTaskPlan(deps.state()?.config.ui.planBackend ?? 'chatgpt'); }
     else void sendComposer(delivery, undefined, undefined, controlAction);
@@ -2614,7 +2644,14 @@ function dateHeading(section: DateSection): HTMLElement {
   return heading;
 }
 
+function syncInstantSelection(): void {
+  const chat = openChatSummary();
+  const child = chat?.origin?.kind === 'worker' || chat?.origin?.kind === 'helper';
+  instantDialog?.select(child ? null : chat?.id ?? null, chat?.projectId ?? null);
+}
+
 function paintSessions(): void {
+  syncInstantSelection();
   // Keep the pointer's elected rows alive while asynchronous activity snapshots arrive.
   if (sidebarOrder?.interacting) return;
   // Nor replace the name field mid-word: an input method's composition (Chinese, Japanese,
@@ -9398,6 +9435,10 @@ function queuedWaitReason(entry: InputEntry): 'send-check' | 'extension' | 'tool
 
 export function chatApply(state: AppState, previous?: Config): void {
   const { config, bridge } = state;
+  if (previous && previous.tunnel.profileId !== config.tunnel.profileId) {
+    instantDialog?.select(null, null);
+    syncInstantSelection();
+  }
   if (previous && JSON.stringify(previous.roots) !== JSON.stringify(config.roots)) reviewPanel?.invalidateChatEdits();
   applyRouteSettling(state.status.routeSettlingUntil ?? 0);
   if (bridgePresent !== bridge.present) { bridgePresent = bridge.present; paintPendingInputs(); }
@@ -10942,6 +10983,16 @@ export function initChat(next: Deps): void {
   // The composer's Share a folder means a folder on this computer: straight to the picker.
   $('composerFolder').addEventListener('click', () => void addLocalProject());
   scheduleDialog = initScheduleDialog(api, () => void paintScheduleLine());
+  instantDialog = initInstantDialog(api, () => {
+    const config = deps.state()?.config;
+    if (!config?.multiAgent.enabled) {
+      const path = [t('Settings'), t('Workspace'), t('Permissions')].join(' → ');
+      return t('Turn on Sub-agents in {0}, then reopen Instant.', [path]);
+    }
+    if (config.readOnly) return t('off in read-only mode');
+    if (config.multiAgent.autoWorktrees) return t('Instant is unavailable with isolated worker worktrees.');
+    return Math.min(workerSlotLimit(config.multiAgent) ?? 0, config.multiAgent.chatsAtOnce || 8);
+  });
   let sshDialogGeneration = 0;
   const sshProjectDialog = initSshProjectDialog(api, (project, known, asked) => {
     showAddedProject(project, sshDialogGeneration);

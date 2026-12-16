@@ -135,6 +135,8 @@ const entrySchema = inputArgs.extend({
   /** `rotation`: the app's automatic continue that starts a fresh turn in a long one (#1402). */
   purpose: z.enum(['user', 'decision', 'rotation']).optional(),
   lifetime: z.literal('temporary-planner').optional(),
+  /** Instant planning cannot fall back to a different effort when the picker changes. */
+  exactModel: z.literal(true).optional(),
   decisionSourceSessionId: z.string().min(8).max(64).optional(),
   response: z.string().max(16000).optional(),
   state: z.enum(['queued', 'browser', 'tool', 'sent', 'cancelled', 'failed', 'decision']),
@@ -2832,11 +2834,12 @@ export async function ownSentResidue(conversationId: string, now = Date.now()): 
     .filter((row, index, all) => !row.messageId.startsWith('input:') && all.findIndex(other => other.messageId === row.messageId) === index);
 }
 
-export function claimBrowserInput(id: string, owner: string, conversationId: string | null, requiresAuthorization = false): Promise<InputEntry | null> {
+export function claimBrowserInput(id: string, owner: string, conversationId: string | null, requiresAuthorization = false, strictModelCapable = false): Promise<InputEntry | null> {
   return serial(async () => {
     const current = await load();
     const entry = current.find((row) => row.id === id);
     if (!entry || !preparable(entry) || (entry.state === 'browser' && !requiresAuthorization) || entry.dueAt > Date.now() || !owner) return null;
+    if (entry.exactModel && (!requiresAuthorization || !strictModelCapable)) return null;
     // An older browser that would Send immediately from claim cannot take this
     // automatic rotation: it must pass the separate durable Send fence.
     if (afterStopRotation(entry) && !requiresAuthorization) {
@@ -3420,6 +3423,7 @@ export function publishBrowserDecision(id: string, owner: string, conversationId
 }
 export async function requestBrowserDecision(text: string, signal: AbortSignal, options: {
   lifetime?: 'temporary-planner';
+  exactModel?: true;
   sourceSessionId?: string; conversationId?: string | null; model?: string | null;
   reasoningEffort?: InputArgs['reasoningEffort'] | null;
   publish?: (text: string) => void;
@@ -3460,6 +3464,7 @@ export async function requestBrowserDecision(text: string, signal: AbortSignal, 
         // null means ChatGPT's current selection; only an omitted value gets the historical default.
         model: options.model === undefined ? DEFAULT_HELPER_CHAT_MODEL : options.model,
         reasoningEffort: options.reasoningEffort === undefined ? 'high' : options.reasoningEffort,
+        ...(options.exactModel ? { exactModel: true } : {}),
         decisionSourceSessionId: options.sourceSessionId, lifetime: options.lifetime, purpose: 'decision', state: 'queued', owner: null,
         createdAt: Date.now(), conversationId: options.conversationId ?? null });
       await commit(append(current, entry));

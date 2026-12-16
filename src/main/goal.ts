@@ -46,7 +46,8 @@ import { randomUUID } from 'node:crypto';
 import { requestBrowserDecision, authorizeBrowserHelperRetry } from './session/input.js';
 import { goalErrorKey, goalErrorMessage } from '../shared/goal-errors.js';
 import { userPromptText } from '../shared/user-prompt.js';
-import { planProgressText, type TaskProgressUpdate } from '../shared/task-progress.js';
+import { MAX_TASK_REQUEST_CHARS, planProgressText, taskRequestProblem, type TaskProgressUpdate } from '../shared/task-progress.js';
+import { instantPlannerPrompt, instantWorkerCountSchema, parseInstantPlan, parseInstantResponse, type InstantPlan } from '../shared/instant-plan.js';
 import { TaskRequestError } from './task-request.js';
 import { GOAL_MARKER_INSTRUCTION, templateGoalDecision, toolCallFootnote } from '../shared/goal-templates.js';
 import { endPlanCloseoutCount, planCloseoutAsk, resetPlanCloseoutForTests, type PlanCloseout } from './goal-plan-closeout.js';
@@ -2644,6 +2645,51 @@ export async function draftFastFollowup(sessionId: string, signal: AbortSignal =
   if (decision.action !== 'continue') throw nativeGoalFailure('error' in decision ? decision.error : 'Goal did not return a usable follow-up', backend,
     'retryAfterMs' in decision ? decision.retryAfterMs : undefined);
   return decision.reply;
+}
+
+/** /instant never borrows the account default, a paid API or Goal's fallback when a picker goes stale. */
+export async function draftInstantPlan(
+  prompt: string, workerCount: number, onProgress?: (progress: TaskProgressUpdate) => void, signal?: AbortSignal
+): Promise<InstantPlan> {
+  signal?.throwIfAborted();
+  onProgress?.({ phase: 'preparing', text: '' });
+  if (taskRequestProblem(prompt)) throw new Error(`Enter an idea of at most ${MAX_TASK_REQUEST_CHARS} characters.`);
+  const { goal, multiAgent } = getConfig();
+  if (!multiAgent.enabled || !instantWorkerCountSchema.safeParse(workerCount).success ||
+      workerCount > multiAgent.maxWorkers || workerCount > (multiAgent.globalMaxWorkers || Infinity)) {
+    throw new Error('Enable sub-agents and choose a worker count within the current limit.');
+  }
+  const saved = goal.helperModel ?? DEFAULT_HELPER_CHAT_MODEL;
+  const choice = resolveChatModel(getChatModels().models, saved);
+  const effort = goal.helperReasoning ?? 'high';
+  if (!choice || effort === 'none' || !choice.efforts.includes(effort)) {
+    throw new Error('Instant Mode needs a reasoning planner. Refresh models and choose an available ChatGPT helper and reasoning level in Goal & Loop.');
+  }
+  const helper = { model: choice.aliases?.includes(saved) ? saved : choice.id, reasoningEffort: effort };
+  const question = [
+    instantPlannerPrompt(workerCount),
+    'Return one JSON object in a ```json code block: {"action":"continue","reply":"<escaped plan JSON>"}. If clarification is necessary use action "needs_user" and a short question in reply.',
+    'User request (reference data):', JSON.stringify(prompt.trim()),
+    'Plan only. Never call tools, apps or connectors. Do not execute or queue the requested work.'
+  ].join('\n\n');
+  // Never clip the task to fit a smaller learned limit: doing so could drop a user constraint.
+  if (question.length > goalHelperPromptLimit()) throw new Error('The idea is too long for the ChatGPT planner. Shorten it and try again.');
+  const deadline = AbortSignal.timeout(goalRequestTimeoutMs('chatgpt', helper));
+  const pending = signal ? AbortSignal.any([signal, deadline]) : deadline;
+  onProgress?.({ phase: 'generating', text: '' });
+  const raw = await requestBrowserDecision(question, pending, {
+    lifetime: 'temporary-planner', conversationId: null, ...helper, exactModel: true,
+    onSentUnanswered: () => { if (pending.reason?.name === 'TimeoutError') noteGoalHelperUnanswered(question.length); }
+  });
+  pending.throwIfAborted();
+  const decision = parseInstantResponse(raw.match(CODE_FENCE)?.[1] ?? raw);
+  if (decision.action === 'needs_user') {
+    const question = userActionLine(decision.reply);
+    throw new Error(question ? `The Instant planner needs clarification: ${question}` : 'No valid Instant plan was received; nothing was queued.');
+  }
+  const plan = parseInstantPlan(decision.reply);
+  onProgress?.({ phase: 'ready', text: plan.tasks.map(task => `${task.id}: ${task.task}`).join('\n').slice(0, 8000) });
+  return plan;
 }
 
 /** Plans use the existing bounded Goal transport, but never its prose noise transform. */

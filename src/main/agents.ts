@@ -17,7 +17,7 @@ import { randomUUID } from 'node:crypto';
 import type { AgentInfo, AgentMessage, AgentState, ReasoningEffort, SwarmState } from '../shared/session.js';
 import { REASONING_EFFORTS, isReasoningEffort } from '../shared/session.js';
 import { getConfig } from './config.js';
-import { setWorkerSlotSource, workerSlotsRefusal } from './chats-at-once.js';
+import { automaticPauseRefusal, setWorkerSlotSource, workerSlotsRefusal } from './chats-at-once.js';
 import { liveConnectorName } from './mcp/surfaces.js';
 import { workerBrief, workerOwnTask } from '../shared/worker-brief.js';
 import { getChatModels, refreshForUnoffered } from './chat-models.js';
@@ -125,6 +125,8 @@ export const WORKER_THINKING_MAX_MS = 2 * 60 * 60_000;
 export const WORKER_CONTEXT_CEILING_TOKENS = 400_000;
 
 export class AgentError extends Error {}
+/** An admission-only local capacity refusal. No worker was created or contacted. */
+export class WorkerCapacityError extends AgentError {}
 
 /** Raised at every `agents` action reached from a conversation outside the active run. */
 export class AgentsBusyError extends AgentError {
@@ -1716,6 +1718,15 @@ export function isReviewerConversation(conversationId: string | null | undefined
     member.info.reviewer === true && member.info.conversationId === conversationId));
 }
 
+/** Once bound, an automatic Instant worker stays restricted even in parked history.
+ * An unattributed call cannot safely be treated as an ordinary chat during an active assignment. */
+export function instantReaderRestricted(conversationId: string | null | undefined): boolean {
+  return allFamilies().some(owner => [...owner.agents.values()].some(member =>
+    member.info.instant?.mode === 'json-object' && (conversationId
+      ? member.info.conversationId === conversationId
+      : occupiesSlot(member.info.state) && !unpublishedAgents.has(member))));
+}
+
 /** This Goal chat's step reviewer, live or parked; the newest when there were several (#1832). */
 export function reviewerFor(conversationId: string | null | undefined): AgentInfo | null {
   if (!conversationId) return null;
@@ -1875,7 +1886,7 @@ export function hasRetiredWorkerLeases(): boolean {
 
 export interface SpawnInput {
   /** `reviewer` only from the app's Goal step reviewer (#1832); the agents tool cannot set it. */
-  workers: ReadonlyArray<{ label?: string; task: string; model?: string | null; reasoning_effort?: string | null; reviewer?: boolean }>;
+  workers: ReadonlyArray<{ label?: string; task: string; model?: string | null; reasoning_effort?: string | null; reviewer?: boolean; instant?: AgentInfo['instant'] }>;
   /**
    * What every worker in this spawn needs to know, written once.
    *
@@ -2295,7 +2306,11 @@ export function spawn(input: SpawnInput, options: SpawnOptions = {}): SpawnResul
     // the browser types, the repeated-spawn match, the status table, the snapshot — then
     // sees the same single string a worker actually receives, with no second field to keep
     // in step and no way for the two halves to be delivered apart.
-    return { label, task: briefFor(context, task), model, reasoningEffort, reviewer: worker.reviewer === true };
+    if (worker.instant && (!model || reasoningEffort !== 'none' || worker.reviewer || !worker.instant.assignmentId || !worker.instant.sessionId)) {
+      throw new AgentError('An Instant worker needs an assignment, explicit model and Instant effort.');
+    }
+    return { label, task: briefFor(context, task), model, reasoningEffort, reviewer: worker.reviewer === true,
+      instant: worker.instant };
   });
 
   const conversationId = input.caller.conversationId ?? null;
@@ -2390,7 +2405,7 @@ export function spawn(input: SpawnInput, options: SpawnOptions = {}): SpawnResul
     const total = live.length + planned.length;
     if (resumedDormant) parkRun(run, 'a new spawn was rejected before changing its dormant history');
     else if (createdFreshRun) runs.delete(run.runId);
-    throw new AgentError(`That would make ${total} live workers; the limit set in the app is ${max}.`);
+    throw new WorkerCapacityError(`That would make ${total} live workers; the limit set in the app is ${max}.`);
   }
 
   const globalMax = getConfig().multiAgent.globalMaxWorkers ?? 0;
@@ -2398,7 +2413,7 @@ export function spawn(input: SpawnInput, options: SpawnOptions = {}): SpawnResul
   if (globalMax > 0 && globalTotal > globalMax) {
     if (resumedDormant) parkRun(run, 'a new spawn was rejected by the global worker admission cap');
     else if (createdFreshRun) runs.delete(run.runId);
-    throw new AgentError(
+    throw new WorkerCapacityError(
       `GLOBAL_WORKER_LIMIT: that would make ${globalTotal} live workers across all prime families; ` +
         `the global worker admission limit set in the app is ${globalMax}. Wait for a worker to stop and try again.`
     );
@@ -2417,12 +2432,15 @@ export function spawn(input: SpawnInput, options: SpawnOptions = {}): SpawnResul
 
   // Chats working at once (#1694): workers are chats too. The prime's own slot passes to them, and
   // each new worker's slot is named after it so it follows the worker (Haz on #2051).
-  const chatsAtOnce = workerSlotsRefusal(conversationId, ids.map(id => workerSlotKey(activeRun.runId, id)));
+  const now = Date.now();
+  const chatsAtOnce = workerSlotsRefusal(conversationId, ids.map(id => workerSlotKey(activeRun.runId, id)), now);
   if (chatsAtOnce) {
     if (resumedDormant) parkRun(run, 'a new spawn was refused by the chats-at-once limit');
     else if (createdFreshRun) runs.delete(run.runId);
     logInfo(`agents: spawn of ${planned.length} worker(s) refused: ${chatsAtOnce}`);
-    throw new AgentError(
+    // A provider pause is not a local capacity refusal and must not trigger an automatic retry.
+    const Refusal = automaticPauseRefusal(now) ? AgentError : WorkerCapacityError;
+    throw new Refusal(
       `CHATS_AT_ONCE: ${chatsAtOnce} ("Chats working at once" in the app). No workers were created. ` +
         'Continue the work yourself, or end this turn and spawn when another chat has finished; do not retry right away.'
     );
@@ -2434,6 +2452,7 @@ export function spawn(input: SpawnInput, options: SpawnOptions = {}): SpawnResul
     const id = ids[index] as string;
     const agent = makeWorker(id, worker.label || id, worker.task, worker.model, worker.reasoningEffort);
     agent.info.workerAllocationRunId = activeRun.runId;
+    if (worker.instant) agent.info.instant = { ...worker.instant };
     if (worker.reviewer) { agent.info.reviewer = true; agent.info.reviewAskedAt = Date.now(); }
     activeRun.agents.set(id, agent);
     stampOwner(activeRun);
@@ -2479,7 +2498,7 @@ export function spawn(input: SpawnInput, options: SpawnOptions = {}): SpawnResul
  * worker still gets one; only an exact repetition of work already under way is folded back.
  */
 function matchExistingRequest(
-  requested: ReadonlyArray<{ label: string; task: string; model: string | null; reasoningEffort: ReasoningEffort | null }>,
+  requested: ReadonlyArray<{ label: string; task: string; model: string | null; reasoningEffort: ReasoningEffort | null; instant?: AgentInfo['instant'] }>,
   live: readonly Agent[]
 ): Agent[] | null {
   if (requested.length === 0 || live.length === 0) return null;
@@ -2499,7 +2518,9 @@ function matchExistingRequest(
     // way spawn would have written it.
     const found = live.find(
       (agent) =>
-        !taken.has(agent) &&
+        !taken.has(agent) && worker.instant?.assignmentId === agent.info.instant?.assignmentId &&
+        worker.instant?.mode === agent.info.instant?.mode && worker.instant?.sessionId === agent.info.instant?.sessionId &&
+        worker.instant?.projectId === agent.info.instant?.projectId &&
         (shape(agent.info.label, agent.info.task, agent.info.model, agent.info.reasoningEffort) ===
           shape(worker.label || agent.info.id, worker.task, worker.model, worker.reasoningEffort) ||
           shape(agent.info.label, agent.info.task, agent.info.model, agent.info.reasoningEffort) ===
@@ -2540,6 +2561,7 @@ function retiredAgent(caller: Caller): Agent | null {
  */
 function assertRoute(from: Agent, to: Agent): void {
   if (from.info.id === to.info.id) throw new AgentError('An agent cannot message itself');
+  if (to.info.instant) throw new AgentError('Instant assignments are one-shot and cannot be changed or reused.');
   if (from.info.role === 'worker' && to.info.role !== 'prime') {
     throw new AgentError('Workers may only message the prime agent. Send it there and let the prime decide.');
   }
@@ -3322,7 +3344,9 @@ function planFinish(agent: Agent, result: string): { info: AgentInfo; report: Ag
   // changed: this worker is reusable. Spawning a replacement for work its own chat already
   // understands is both the expensive answer and the one that fills ChatGPT with abandoned
   // conversations, which is the behaviour reusable workers exist to stop.
-  const capacity = terminal
+  const capacity = agent.info.instant
+    ? `\n(${agent.info.id} was a one-shot Instant assignment and cannot be reused.)`
+    : terminal
     ? `
 (${agent.info.id} is finished for good: its own chat has reached the context limit, so it cannot be woken again. ` +
       `${slots}Spawn a new worker for any remaining work.)`

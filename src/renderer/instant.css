@@ -1,0 +1,18 @@
+/* Keep controls reachable even when the planner returns its full task budget. */
+.instant-dialog[open] { display: flex; flex-direction: column; overflow: hidden; }
+.instant-dialog > .plugin-dialog-body { min-height: 0; overflow-y: auto; overflow-wrap: anywhere; }
+.instant-dialog > .pet-delete-actions { margin: 0; flex-wrap: wrap; }
+#instantLine > button { flex-shrink: 0; }
+#instantDraft > p, #instantStatus { margin: 0; color: var(--soft); }
+#instantDraft:not([hidden]) + #instantStatus:not(:empty) { margin-top: 16px; }
+#instantMessage, .instant-task-text { white-space: pre-wrap; user-select: text; }
+#instantTasks { list-style: none; padding: 0; margin: 12px 0 0; }
+#instantTasks li { display: grid; gap: 6px; padding: 14px 0; border-top: 1px solid var(--edge); }
+#instantTasks li:first-child { padding-top: 0; border: 0; }
+#instantTasks li:last-child { padding-bottom: 0; }
+#instantTasks .instant-heading { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+#instantTasks .instant-heading span, #instantTasks small { color: var(--soft); font-size: calc(12px * var(--text-scale, 1)); }
+#instantTasks [data-state="blocked"] .instant-heading span { color: var(--red); }
+#instantTasks [data-state="passed"] .instant-heading span { color: var(--green); }
+#instantTasks .instant-report { padding: 10px 12px; background: var(--sunk); border-radius: var(--r-sm); }
+#instantTasks .instant-review { display: flex; flex-wrap: wrap; gap: 8px; }

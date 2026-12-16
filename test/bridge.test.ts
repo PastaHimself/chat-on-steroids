@@ -7645,6 +7645,50 @@ describe('delivering a bootstrap', () => {
     }
   });
 
+  it.each(['stale', 'no-controller', 'wrong-project', 'cancelled', 'authorized'] as const)(
+    'only releases an Instant worker to a capable page with a current permit (%s)', async mode => {
+      const { setInstantSendAuthority } = await import('../src/main/instant-authority.js');
+      await pair();
+      const grant = vi.fn(async (_id: string, _run: string, _worker: string, phase: string) =>
+        phase === 'redeem' || mode === 'authorized');
+      if (mode !== 'no-controller') setInstantSendAuthority(grant);
+      try {
+        const conversationId = randomUUID();
+        const { id: sessionId } = await createSession({ conversationId });
+        const { runId } = spawn({ caller: { conversationId }, workers: [{
+          task: 'Review the fixture', instant: { mode: 'json-object', assignmentId: 'approved:review', sessionId,
+            projectId: mode === 'wrong-project' ? 'stale-project' : null },
+          model: 'gpt-6', reasoning_effort: 'none'
+        }] });
+        await waitForOpened(1, 5_000);
+        const id = new URL(opened[0]!).searchParams.get('clf')!;
+        const body = { id, client: 'instant-page', ...(mode !== 'stale' ? { strictModelCapable: true } : {}) };
+        const redeemed = await request('POST', '/commands/redeem', { body });
+        if (mode === 'stale' || mode === 'no-controller') {
+          expect(redeemed.status).toBe(409);
+          expect(redeemed.body).toEqual({ error: 'instant_model_unverified' });
+          expect(grant).not.toHaveBeenCalled();
+          return;
+        }
+        if (mode === 'wrong-project') {
+          expect(redeemed.status).toBe(409);
+          expect(redeemed.body).toEqual({ error: 'instant_project_changed' });
+          return;
+        }
+        expect(redeemed.body).toMatchObject({ command: {
+          type: 'worker', model: 'gpt-6', reasoningEffort: 'none', exactModel: true
+        } });
+        expect(grant).toHaveBeenCalledWith('approved:review', runId, 'worker-1', 'redeem');
+        const step = { id, client: 'instant-page', step: 'sending', instantPermit: true };
+        expect((await request('POST', '/commands/step', { body: { ...step, client: 'other-tab' } })).body).toMatchObject({ ok: false });
+        expect(grant).toHaveBeenCalledTimes(1);
+        const sent = await request('POST', '/commands/step', { body: step });
+        expect(grant).toHaveBeenCalledWith('approved:review', runId, 'worker-1', 'send');
+        expect(sent.body).toMatchObject({ ok: mode === 'authorized', instantAuthorized: mode === 'authorized' });
+      } finally { setInstantSendAuthority(null); }
+    }
+  );
+
   it('names a worker chat after the agent and the task it was given', async () => {
     await pair();
     spawn({ workers: [{ task: 'Rewrite the recorder fixture' }], caller: { conversationId: PRIME_CHAT } });

@@ -1746,3 +1746,47 @@ it('keeps the app clock when ChatGPT reports a written time later than the app s
   const answer = await waitFor(() => { const node = w.document.querySelector('.ev-assistant_message > time'); expect(node).toBeTruthy(); return node!; });
   expect(answer.textContent).toBe(clock(seen + 3_000));
 });
+
+it('opens Instant from its menu and from a typed command without sending the idea as an ordinary message', async () => {
+  const { w, live, input, row } = await slash('instant');
+  const dialog = w.document.getElementById('instantDialog') as HTMLDialogElement;
+  const api = (w as any).api;
+  const { data: { config } } = await api.getState();
+  config.readOnly = false;
+  config.multiAgent.enabled = true;
+  config.multiAgent.maxWorkers = 5;
+  config.multiAgent.globalMaxWorkers = 4;
+  config.multiAgent.chatsAtOnce = 3;
+  const task = { id: 'one', task: 'Review the schema', verify: 'List the fields', dependsOn: [] };
+  api.instantPlan = vi.fn(async () => ({ ok: true, data: { planId: 'draft-id', workerModel: 'test-instant', tasks: [task] } }));
+  api.instantStart = vi.fn(async () => ({ ok: true, data: { sessionId: summary([]).id, projectId: null, runId: 'run',
+    status: 'running', notBefore: 0, maxWorkers: 2, tasks: [{ ...task, status: 'pending' }] } }));
+  row!.click(); await settle();
+  expect(dialog.open).toBe(true);
+  expect(api.instantPlan).not.toHaveBeenCalled();
+  expect((w.document.getElementById('instantWorkers') as HTMLSelectElement).options).toHaveLength(3);
+  w.document.getElementById('instantClose')!.click();
+  input.value = '/instant Audit this module';
+  w.document.getElementById('composer')!.dispatchEvent(new w.Event('submit', { bubbles: true, cancelable: true }));
+  await settle();
+  expect(dialog.open).toBe(true);
+  expect((w.document.getElementById('instantIdea') as HTMLTextAreaElement).value).toBe('Audit this module');
+  w.document.getElementById('instantCreate')!.click(); await settle();
+  expect(api.instantPlan).toHaveBeenCalledWith({ sessionId: summary([]).id, projectId: null, idea: 'Audit this module', concurrency: 2 });
+  expect(api.instantStart).not.toHaveBeenCalled();
+  expect(input.value).toBe('/instant Audit this module');
+  w.document.getElementById('instantStart')!.click(); await settle();
+  expect(api.instantStart).toHaveBeenCalledWith({ planId: 'draft-id', concurrency: 2 });
+  expect(input.value).toBe('');
+  expect(live.sent).toHaveLength(0);
+});
+
+it.each([
+  { name: 'new chat', existing: false, skills: [] },
+  { name: 'same-name skill', existing: true, skills: [{ id: 'instant', name: 'Instant' }] }
+])('never sends a typed Instant task on an ambiguous or ineligible path: $name', async ({ existing, skills }) => {
+  const { w, live, input } = await typed('/instant preserve me', skills, existing);
+  expect((w.document.getElementById('instantDialog') as HTMLDialogElement).open).toBe(false);
+  expect(input.value).toBe('/instant preserve me');
+  expect(live.sent).toHaveLength(0);
+});

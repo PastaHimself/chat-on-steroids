@@ -1,3 +1,4 @@
+import type { InstantControlRequest, InstantDraftRequest, InstantDraftView, InstantStartRequest, InstantView } from '../main/instant-controller.js';
 import type { ChatGroup, ChatGroupsState } from '../shared/chat-groups.js';
 import type { DesktopAskPending } from '../shared/desktop-ask.js';
 import type { WorkspaceTerminalEvent, WorkspaceTerminalInfo } from '../shared/workspace-terminal.js';
@@ -438,6 +439,10 @@ const api = {
   compactSession: (id: string, focus?: string) => call<SessionControlsView>('sessions:compact', focus ? { id, focus } : { id }),
   resumeFromHandoff: (id: string, handoffId: string) => call<SessionControlsView>('sessions:resumeFromHandoff', { id, handoffId }),
   cancelSessionCompaction: (id: string) => call<SessionControlsView>('sessions:cancelCompaction', { id }),
+  instantPlan: (request: InstantDraftRequest) => call<InstantDraftView>('instant:plan', request),
+  instantStart: (request: InstantStartRequest) => call<InstantView>('instant:start', request),
+  instantStatus: (sessionId: string) => call<InstantView | null>('instant:status', sessionId),
+  instantControl: (request: InstantControlRequest) => call<InstantView>('instant:control', request),
   draftTaskPlan: (text: string, backend: 'api' | 'chatgpt', requestId?: string) => call<string[]>('sessions:plan', { text, backend, requestId }),
   sendInput: (input: InputArgs) => call<InputEntry>('sessions:send', input),
   retryInputBrowser: (id: string) => call<InputEntry | null>('sessions:retryBrowser', { id }),

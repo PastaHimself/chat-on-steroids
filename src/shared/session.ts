@@ -1049,6 +1049,13 @@ export interface AgentInfo {
    * step's changes. It only reads, and it holds that chat's next Goal step while it works.
    */
   reviewer?: boolean;
+  /** App-owned one-shot Instant assignment. JSON jobs permit only a narrow set of read tools. */
+  instant?: Readonly<{
+    mode: 'manual' | 'json-object';
+    assignmentId: string;
+    sessionId: string;
+    projectId: string | null;
+  }>;
   /** When the app last asked the reviewer for a review; the hold lasts at most REVIEW_MAX_MS from it. */
   reviewAskedAt?: number | null;
   /** Messages waiting for this agent, including offered-but-unacknowledged ones. */

@@ -1477,6 +1477,23 @@ describe('durable user input ownership', () => {
     expect(await pendingBrowserInputs()).toEqual([]);
     await expect(enqueueInput(input())).resolves.toMatchObject({ state: 'queued' });
   });
+  it('only lets a browser with exact-model and pre-send checks claim an Instant planner', async () => {
+    const controller = new AbortController();
+    const answer = requestBrowserDecision('Instant idea', controller.signal, {
+      lifetime: 'temporary-planner', model: 'gpt-6', reasoningEffort: 'high', exactModel: true
+    });
+    await vi.waitFor(async () => expect(await pendingBrowserInputs()).toHaveLength(1));
+    const row = (await listInputs())[0]!;
+    expect(await claimBrowserInput(row.id, 'legacy', null, true)).toBeNull();
+    expect(await claimBrowserInput(row.id, 'no-fence', null, false, true)).toBeNull();
+    expect(await claimBrowserInput(row.id, 'planner', null, true, true)).toMatchObject({
+      exactModel: true, model: 'gpt-6', reasoningEffort: 'high', text: 'Instant idea'
+    });
+    expect(await authorizeBrowserInput(row.id, 'planner', null)).toBe(true);
+    expect(await acknowledgeBrowserInput(row.id, 'planner', null)).toBe(true);
+    expect(await completeBrowserDecision(row.id, 'planner', 'plan', null)).toBe(true);
+    await expect(answer).resolves.toBe('plan');
+  });
   it('keeps temporary planner text and answer out of durable storage and accepts an exact id-less receipt', async () => {
     const controller = new AbortController();
     const wake = vi.fn(async () => undefined);
