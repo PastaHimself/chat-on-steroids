@@ -4143,5 +4143,6 @@
   "No main chat is available here yet. Open or create a main chat to run the plan.": "ここで使えるメインチャットはまだありません。プランを実行するには、メインチャットを開くか新しく作成してください。",
   "Schedule for later": "後で実行するように予約",
   "Earliest start": "最も早い開始日時",
-  "View full plan": "プラン全体を表示"
+  "View full plan": "プラン全体を表示",
+  "Plan a task and hand it to Instant workers.": "タスクを計画して、Instant ワーカーに割り当てます。"
 }

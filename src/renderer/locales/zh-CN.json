@@ -4143,5 +4143,6 @@
   "No main chat is available here yet. Open or create a main chat to run the plan.": "此处暂时没有可用的主聊天。请打开或创建一个主聊天以运行计划。",
   "Schedule for later": "安排稍后执行",
   "Earliest start": "最早开始时间",
-  "View full plan": "查看完整计划"
+  "View full plan": "查看完整计划",
+  "Plan a task and hand it to Instant workers.": "规划一项任务并将其交给 Instant 工作代理。"
 }

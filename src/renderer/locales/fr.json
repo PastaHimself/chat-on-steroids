@@ -4313,5 +4313,6 @@
   "No main chat is available here yet. Open or create a main chat to run the plan.": "Aucune discussion principale n’est encore disponible ici. Ouvrez-en une ou créez-en une pour exécuter le plan.",
   "Schedule for later": "Programmer pour plus tard",
   "Earliest start": "Début au plus tôt",
-  "View full plan": "Voir le plan complet"
+  "View full plan": "Voir le plan complet",
+  "Plan a task and hand it to Instant workers.": "Planifiez une tâche et confiez-la aux agents Instant."
 }
