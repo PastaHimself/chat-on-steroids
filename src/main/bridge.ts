@@ -176,7 +176,7 @@ import {
 import { inFlightMcpRequests, inFlightToolCalls, onRunningToolChange, runningToolCalls, runningToolConversations, runningToolProgress, sentResults, settlingToolCalls } from './mcp/call-context.js';
 import { idlePageCloseAfterMs, selectIdlePages, type IdlePageFacts } from './idle-page-close.js';
 import { authorizeInstantSend } from './instant-authority.js';
-import { automaticPauseRefusal, automaticSendRefusal, chatsAtOnceStatus, noteChatLimit, restoreChatsAtOnce, setWorkingChatsSource } from './chats-at-once.js';
+import { automaticPauseRefusal, automaticSendRefusal, chatsAtOnceStatus, noteChatCapacityReleased, noteChatLimit, restoreChatsAtOnce, setWorkingChatsSource } from './chats-at-once.js';
 import { nativeHandoffPrompt } from './session/handoff-prompt.js';
 import { DEFAULT_HANDOFF_PROMPT, MAX_COMPACT_FOCUS_CHARS } from '../shared/handoff.js';
 import { briefShortfall, resumeBootstrapText } from './session/handoff.js';
@@ -4566,7 +4566,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       await bindChatToLinkedProject(recordedSession, chatgptProject).catch(error =>
         logWarn(`projects: chat ${recordedSession} stays outside the project linked to ${chatgptProject}: ${error instanceof Error ? error.message : String(error)}`));
     }
-    if (committed?.wake) wakeBrowserWork();
+    if (committed?.wake) {
+      wakeBrowserWork();
+      noteChatCapacityReleased();
+    }
     return json(res, 200, { sessionId: committed!.sessionId, stored: committed!.stored }, origin);
   }
 
@@ -6309,8 +6312,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         const sourceConversation = primeConversation(command.spec.runId);
         const source = sourceConversation ? await findSessionByConversation(sourceConversation, { requireUnique: true }) : null;
         const sessionId = source?.conversationId === sourceConversation ? source?.id : undefined;
-        const prepare = () => prepareSessionPrompt(described.text, { sessionId, workingDirectory, subAgent: true });
         const pinned = invitation?.instant;
+        const prepare = () => prepareSessionPrompt(described.text, { sessionId, workingDirectory, subAgent: true,
+          ...(pinned ? { instantWorker: { readOnly: pinned.mode === 'json-object' || pinned.correctionOnly === true || pinned.readOnly === true } } : {})
+        });
         if (pinned) {
           // Preparing a brief reads project instructions. Never let a move or a Compact &
           // Resume between redemption and preparation pull in a different project's context.
@@ -7444,6 +7449,7 @@ async function startBridgeOnce(epoch: number, prepared?: PreparedBridge): Promis
     notifyBrowserActivity(conversationId);
     // A release that waited for the last running tool call goes ahead now (#2286).
     if (tabReleaseWaiting.size) retryWaitingTabReleases(conversationId);
+    if (!runningToolCalls(conversationId)) noteChatCapacityReleased();
   });
   dropSpawnRequestListener?.();
   dropSpawnRequestListener = onSpawnRequest((workers) => {
@@ -13424,7 +13430,7 @@ function bootstrapText(spec: CommandSpec, summary: string, exactModel = false): 
   if (spec.type === 'worker') {
     if (exactModel) {
       return `${spec.task}\n\n(Chat On Steroids: you are ${spec.agent}, a one-task Instant worker. ` +
-        `Report once to the prime with action=finish via the agents tool${ownCoreHint()}.)`;
+        `Submit the required report as the final assistant reply. The app reads that reply; do not call agents finish. For task tools only, use the Core connector${ownCoreHint()}.)`;
     }
     // The brief, then the shortest protocol that still routes: who you are, where reports go,
     // and that other workers are not reachable. Nothing about identity beyond the name,

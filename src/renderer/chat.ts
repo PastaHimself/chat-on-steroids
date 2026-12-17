@@ -131,7 +131,7 @@ import { initFeedbackDialog } from './feedback-dialog.js';
 import { createChatgptProjectPicker } from './chatgpt-project-picker.js';
 import { openRelatedFolders } from './related-folders-dialog.js';
 import { initScheduleDialog } from './schedule-dialog.js';
-import { initInstantInline, instantMainChat } from './instant-inline.js';
+import { initInstantInline, instantMainChat, mergeInstantMessages } from './instant-inline.js';
 import { nextRunAfter, sameLocalDay, type ScheduleRepeat } from '../shared/schedule.js';
 import { localToolDetail, localToolMetric, localToolTitle } from './tool-titles.js';
 
@@ -7566,8 +7566,12 @@ function paintDetail(followBottom = historyBefore === null): void {
   appendRetiredInputs(Infinity);
   for (const key of rowCache.keys()) if (!keep.has(key)) rowCache.delete(key);
   placeTurnLines(timelineRows, workedSegments);
-  reconcileChildren($('timeline'), groupImageRows(renderRounds(timelineRows, tracesFor === selectedId ? traces : {}, turnWorking,
-    turnWorking ? openTurnId(events) : null, selectedId, toolGroups, sayRows, true)));
+  const visibleRows = groupImageRows(renderRounds(timelineRows, tracesFor === selectedId ? traces : {}, turnWorking,
+    turnWorking ? openTurnId(events) : null, selectedId, toolGroups, sayRows, true));
+  const firstInstantVisible = olderHistoryPending() ? oldest : 0;
+  const instantRows = agentFilter !== null ? [] : (instantInline?.records(selectedId) ?? []).filter(({ at }) =>
+    (at >= firstInstantVisible) && (historyBefore === null || at <= newest));
+  reconcileChildren($('timeline'), mergeInstantMessages(visibleRows, instantRows, row => rowEvents.get(row)?.time));
   paintedTimelineFor = detailFor;
   paintedTimelineEvents = shown;
   paintedDetailEvents = events;
@@ -11037,6 +11041,7 @@ export function initChat(next: Deps): void {
   // The composer's Share a folder means a folder on this computer: straight to the picker.
   $('composerFolder').addEventListener('click', () => void addLocalProject());
   scheduleDialog = initScheduleDialog(api, () => void paintScheduleLine());
+  let instantPaintQueued = false;
   instantInline = initInstantInline(api, () => {
     const config = deps.state()?.config;
     if (!config?.multiAgent?.enabled) {
@@ -11046,7 +11051,11 @@ export function initChat(next: Deps): void {
     if (config.readOnly) return t('off in read-only mode');
     if (config.multiAgent.autoWorktrees) return t('Instant is unavailable with isolated worker worktrees.');
     return instantWorkerLimit(config.multiAgent);
-  }, () => { paintAutomationSwitch(); paintDeliveryControls(); });
+  }, () => { paintAutomationSwitch(); paintDeliveryControls(); }, () => {
+    if (instantPaintQueued) return;
+    instantPaintQueued = true;
+    queueMicrotask(() => { instantPaintQueued = false; if (instantInline) paintDetail(); });
+  });
   syncInstantSelection();
   let sshDialogGeneration = 0;
   const sshProjectDialog = initSshProjectDialog(api, (project, known, asked) => {

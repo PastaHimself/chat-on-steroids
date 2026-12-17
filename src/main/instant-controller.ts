@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { instantPlanSchema, type InstantPlan } from '../shared/instant-plan.js';
+import { instantNonPlanSchema, instantPlanSchema, type InstantNonPlan, type InstantPlan } from '../shared/instant-plan.js';
 import {
   createInstantQueue, controlInstantQueue, claimInstantTask, reportInstantTask, reviewInstantTask,
-  blockInstantTask, nextInstantWakeAt, instantQueueSchema, type InstantQueue, type InstantQueueTask
+  correctInstantTask, instantAttemptId, blockInstantTask, nextInstantWakeAt, instantQueueSchema, type InstantQueue, type InstantQueueTask
 } from '../shared/instant-queue.js';
 import type { InstantWorkerJob, InstantWorkerRef } from './instant-worker.js';
 
@@ -11,15 +11,16 @@ const id = z.string().min(1).max(128);
 const MAX_RUNS = 40;
 const DRAFT_TTL = 30 * 60_000;
 const MAX_WAIT = 24 * 60 * 60_000;
-const LOCAL_CAPACITY_RECHECK = 30_000;
+
 const scopeSchema = z.object({ sessionId: id, projectId: id.nullable(), conversationId: id, profileId: id }).strict();
 const storedRunSchema = scopeSchema.extend({
   queue: instantQueueSchema,
+  createdAt: z.number().int().nonnegative().optional(), updatedAt: z.number().int().nonnegative().optional(),
   model: id,
   refs: z.record(z.string().max(130), z.object({ runId: id, workerId: id }).strict()),
   message: z.string().max(4000).optional(),
   waitForSlot: z.number().int().nonnegative().optional(),
-  sendPermits: z.array(z.string().max(130)).max(24).optional(),
+  sendPermits: z.array(z.string().max(130)).max(72).optional(),
   primeReview: z.discriminatedUnion('state', [
     z.object({ state: z.enum(['queued', 'submitted', 'unavailable']) }).strict(),
     z.object({ state: z.literal('complete'), summary: z.string().trim().min(1).max(2500) }).strict()
@@ -49,23 +50,34 @@ export type InstantDraftRequest = z.infer<typeof instantDraftRequestSchema>;
 export type InstantStartRequest = z.infer<typeof instantStartRequestSchema>;
 export type InstantControlRequest = z.infer<typeof instantControlRequestSchema>;
 export type InstantDraftView = { planId: string; tasks: InstantPlan['tasks']; workerModel: string };
+export type InstantComposerReply = InstantDraftView | InstantNonPlan;
 export type InstantView = InstantQueue & Pick<Scope, 'sessionId' | 'projectId'> & {
-  message?: string; stale?: boolean;
+  message?: string; stale?: boolean; createdAt?: number; updatedAt?: number;
   primeReviewState?: 'queued' | 'submitted' | 'unavailable' | 'complete';
   primeSummary?: string;
 };
 
 type WorkerOutcome = { status: 'running' } | { status: 'done' | 'blocked'; result: string };
+export type InstantTaskReviewInput = {
+  task: string; verify: string; report: string; formatCheck: boolean | null; attempt: number; priorFeedback?: string;
+};
+export type InstantTaskVerdict = { decision: 'accept' | 'correct' | 'block'; reason: string };
+const verdictSchema = z.object({
+  decision: z.enum(['accept', 'correct', 'block']), reason: z.string().trim().min(1).max(1000)
+}).strict();
+
 export interface InstantControllerDeps {
   load(): Promise<unknown>;
   save(state: unknown): Promise<void>;
   session(sessionId: string): Promise<{ conversationId: string; projectId: string | null } | null>;
   profileId?(): string;
-  draftPlan(idea: string, concurrency: number, model: string): Promise<InstantPlan>;
-  openChat?(opening: { planId: string; projectId: string | null; profileId: string; model: string; idea: string; createdAt: number },
+  draftPlan(idea: string, concurrency: number, model: string): Promise<InstantPlan | InstantNonPlan>;
+  openChat?(opening: { planId: string; projectId: string | null; profileId: string; model: string; idea: string; createdAt: number; tasks?: InstantPlan['tasks'] },
     current: () => boolean): Promise<{ sessionId: string; conversationId: string }>;
   reviewPrime?(tasks: Array<Pick<InstantQueueTask, 'id' | 'task' | 'verify'> & { report: string; note: string }>,
     model: string, signal: AbortSignal, profileId: string): Promise<string>;
+  reviewTask?(input: InstantTaskReviewInput, model: string, signal: AbortSignal, profileId: string): Promise<InstantTaskVerdict>;
+  changed?(sessionId: string): void;
   primeIdle?(): void;
   maxWorkers(): number;
   workerModel(): string | null;
@@ -87,6 +99,8 @@ const view = (run: Run): InstantView => ({
     const ref = task.dispatchId ? run.refs[task.dispatchId] : undefined;
     return { ...structuredClone(task), workerId: ref?.workerId };
   }),
+  ...(run.createdAt !== undefined ? { createdAt: run.createdAt } : {}),
+  ...(run.updatedAt !== undefined ? { updatedAt: run.updatedAt } : {}),
   sessionId: run.sessionId, projectId: run.projectId, ...(run.message ? { message: run.message } : {}),
   ...(run.primeReview ? { primeReviewState: run.primeReview.state } : {}),
   ...(run.primeReview?.state === 'complete' ? { primeSummary: run.primeReview.summary } : {})
@@ -126,13 +140,23 @@ export function checkInstantTextResult(job: InstantWorkerJob, result: string): b
   } catch { return false; }
 }
 
+function holdInstantTaskForManualReview(queue: InstantQueue, dispatchId: string, reason: string): InstantQueue {
+  return { ...queue, tasks: queue.tasks.map(task => task.dispatchId === dispatchId
+    ? { ...task, reviewState: 'manual', reviewReason: reason } : task) };
+}
+
 export function createInstantController(deps: InstantControllerDeps) {
   let chain: Promise<unknown> = Promise.resolve();
   let runs: Run[] | undefined;
   let drafting = false;
   let reviewDeferredForDraft = false;
-  let reviewing: { runId: string; cancel: AbortController } | null = null;
+  let reviewing: { runId: string; dispatchId?: string; cancel: AbortController } | null = null;
   let persistenceBlocked = false;
+  // A capacity refusal may itself mutate/park a dormant broker family, emitting another
+  // generic swarm notification. Only real released capacity or a newly started process
+  // can retry that refusal; the serialized queue must not loop on its own notifications.
+  let capacityEpoch = 0;
+  const waitingEpoch = new Map<string, number>();
   const drafts = new Map<string, Draft>();
   const opening = new Set<string>();
   const stopRequests = new Map<string, number>();
@@ -151,7 +175,7 @@ export function createInstantController(deps: InstantControllerDeps) {
     const parsed = storeSchema.safeParse(stored);
     if (!parsed.success ||
       new Set(parsed.data.runs.map(run => run.queue.runId)).size !== parsed.data.runs.length ||
-      new Set(parsed.data.runs.map(run => run.sessionId)).size !== parsed.data.runs.length
+      new Set(parsed.data.runs.filter(run => !terminal(run.queue)).map(run => run.sessionId)).size !== parsed.data.runs.filter(run => !terminal(run.queue)).length
     ) throw new Error('Instant Mode could not read its saved queues. It will not resend work.');
     return runs = parsed.data.runs;
   }
@@ -159,6 +183,10 @@ export function createInstantController(deps: InstantControllerDeps) {
     try {
       await deps.save({ version: 1, runs: next });
       persistenceBlocked = false;
+      for (const run of next) {
+        if (runs?.includes(run)) continue;
+        try { deps.changed?.(run.sessionId); } catch { /* Notification is not a storage failure. */ }
+      }
     } catch (error) {
       // Durable storage may retry this exact snapshot. In memory, keep the same conservative
       // state and never dispatch while a claim, result, pause or cancellation lacks a receipt.
@@ -167,7 +195,7 @@ export function createInstantController(deps: InstantControllerDeps) {
     } finally { runs = next; }
   }
   async function replace(run: Run) {
-    await save((await load()).map(old => old.queue.runId === run.queue.runId ? run : old));
+    await save((await load()).map(old => old.queue.runId === run.queue.runId ? { ...run, updatedAt: now() } : old));
   }
   async function scopeCurrent(scope: Scope): Promise<boolean> {
     try {
@@ -193,10 +221,14 @@ export function createInstantController(deps: InstantControllerDeps) {
       return { id: dependency.id, excerpt, truncated: excerpt.length < result.length };
     });
     return {
+      ...(task.attempt && task.feedback && task.previousReport ? {
+        correction: { attempt: task.attempt, priorReport: task.previousReport, feedback: task.feedback,
+          priorRef: run.refs[instantAttemptId(run.queue.runId, task.id, task.attempt - 1)]! }
+      } : {}),
       assignmentId: task.dispatchId!, conversationId: run.conversationId, sessionId: run.sessionId,
       projectId: run.projectId, profileId: run.profileId, model: run.model,
       task: { id: task.id, task: task.task, verify: task.verify, dependsOn: task.dependsOn,
-        ...(task.resultFormat ? { resultFormat: task.resultFormat } : {}) },
+        ...(task.readOnly ? { readOnly: true as const } : {}), ...(task.resultFormat ? { resultFormat: task.resultFormat } : {}) },
       ...(context.length ? { context: JSON.stringify(context) } : {})
     };
   }
@@ -231,7 +263,7 @@ export function createInstantController(deps: InstantControllerDeps) {
       }
       await replace(run);
     }
-    if (deps.check && ['running','paused'].includes(run.queue.status)) {
+    if (!run.queue.primeReviewed && deps.check && ['running','paused'].includes(run.queue.status)) {
       for (const task of run.queue.tasks) {
         if (task.status !== 'review' || !task.dispatchId || !task.report) continue;
         const passed = await deps.check(jobFor(run, task), task.report);
@@ -245,11 +277,96 @@ export function createInstantController(deps: InstantControllerDeps) {
     return run;
   }
 
+  // The committed worker report is the only trigger. Reserve the exact review durably before
+  // sending; never redo a possibly-sent model turn on restart or accept a stale verdict.
+  async function beginTaskReview(original: Run): Promise<Run> {
+    let run = original;
+    if (!run.queue.primeReviewed || run.queue.status !== 'running') return run;
+    for (const t of run.queue.tasks) {
+      if (t.status !== 'review' || t.reviewState === 'manual' || !t.dispatchId || !t.report) continue;
+      const runId = run.queue.runId, dispatchId = t.dispatchId;
+      if (t.reviewState === 'submitted') {
+        if (reviewing?.runId === runId && reviewing.dispatchId === dispatchId) continue;
+        run = { ...run, queue: holdInstantTaskForManualReview(run.queue, dispatchId,
+          'Prime review was interrupted before its verdict was saved. Inspect the worker report; nothing was resent.') };
+        await replace(run);
+        continue;
+      }
+      if (reviewing) continue;
+      if (drafting) { reviewDeferredForDraft = true; continue; }
+      if (!deps.reviewTask || deps.workerModel() !== run.model || deps.maxWorkers() < 1) {
+        run = { ...run, queue: holdInstantTaskForManualReview(run.queue, dispatchId,
+          'The approved Instant Prime was unavailable. Inspect the worker report; it was not accepted.') };
+        await replace(run);
+        continue;
+      }
+      if (persistenceBlocked || stopRequests.has(runId) || deps.canPump?.() === false || !await scopeCurrent(run)) break;
+      const owner = { runId, dispatchId, cancel: new AbortController() };
+      reviewing = owner;
+      run = { ...run, queue: { ...run.queue, tasks: run.queue.tasks.map(task => task.dispatchId === dispatchId
+        ? { ...task, reviewState: 'submitted' as const } : task) } };
+      try { await replace(run); } catch (error) { reviewing = null; throw error; }
+      const pinned = run, report = t.report;
+      const allowed = async () => !owner.cancel.signal.aborted && deps.canPump?.() !== false &&
+        deps.maxWorkers() > 0 && deps.workerModel() === pinned.model && await scopeCurrent(pinned);
+      void (async () => {
+        let deferUntilResume = false;
+        let verdict: InstantTaskVerdict | null = null;
+        try {
+          const formatCheck = deps.check ? await deps.check(jobFor(pinned, t), report) : null;
+          const live = await allowed();
+          const beforeSend = runs?.find(candidate => candidate.queue.runId === runId);
+          if (beforeSend?.queue.status === 'paused' || stopRequests.has(runId)) deferUntilResume = true;
+          if (!deferUntilResume && live && beforeSend?.queue.status === 'running' && !owner.cancel.signal.aborted) {
+            if (formatCheck === false) {
+              verdict = { decision: 'correct', reason: 'The result failed the required format check. Supply valid evidence without repeating actions.' };
+            } else {
+              const response = await deps.reviewTask!({
+                task: t.task, verify: t.verify, report, formatCheck, attempt: t.attempt ?? 0,
+                ...(t.feedback ? { priorFeedback: t.feedback } : {})
+              }, pinned.model, owner.cancel.signal, pinned.profileId);
+              const checked = verdictSchema.safeParse(response);
+              if (checked.success) verdict = checked.data;
+            }
+          }
+        } catch { /* Unsupported model, malformed evidence and unknown delivery all fail closed. */ }
+        try {
+          await serial(async () => {
+            const latest = (await load()).find(x => x.queue.runId === runId);
+            const current = latest?.queue.tasks.find(task => task.dispatchId === dispatchId);
+            if (!latest || !current || current.status !== 'review' || current.reviewState !== 'submitted' ||
+                current.report !== report || latest.queue.status === 'cancelled') return;
+            if (deferUntilResume && !owner.cancel.signal.aborted) {
+              // No model call was made; unlike an interrupted submitted request this can
+              // safely be reviewed on the next explicit resume.
+              await replace({ ...latest, queue: { ...latest.queue, tasks: latest.queue.tasks.map(task =>
+                task.dispatchId === dispatchId ? { ...task, reviewState: undefined } : task) } });
+              return;
+            }
+            if (persistenceBlocked || !await allowed() || owner.cancel.signal.aborted) {
+              verdict = { decision: 'block', reason: 'Prime review lost its original scope. No work was released.' };
+            }
+            // Text-only evidence can establish answer quality, never that a real-world action occurred.
+            const queue = !verdict || (verdict.decision === 'accept' && !current.readOnly && current.resultFormat !== 'json-object')
+              ? holdInstantTaskForManualReview(latest.queue, dispatchId,
+                verdict?.reason ?? 'Prime review did not return a usable verdict. Inspect the worker report; nothing was resent.')
+              : verdict.decision === 'accept' ? reviewInstantTask(latest.queue, dispatchId, true, verdict.reason) :
+                verdict.decision === 'correct' ? correctInstantTask(latest.queue, dispatchId, verdict.reason) :
+                  blockInstantTask(latest.queue, dispatchId, verdict.reason);
+            await replace({ ...latest, queue });
+          });
+        } catch { /* A missing durable result is never authority to send. */ }
+        finally { if (reviewing === owner) reviewing = null; deps.primeIdle?.(); }
+      })();
+    }
+    return run;
+  }
+
   // A logical Instant prime synthesizes already reviewed worker reports once.
   // Never hold the queue's serial lock during a model turn; status and stop remain interactive.
   async function beginPrimeReview(run: Run) {
     const runId = run.queue.runId;
-    if (!deps.reviewPrime || !run.primeReview || run.queue.status !== 'completed') return;
+    if (!run.primeReview || run.queue.status !== 'completed') return;
     if (run.primeReview.state === 'submitted' && reviewing?.runId !== runId) {
       // A restart lost the response observer. Never resubmit a possibly sent review.
       await replace({ ...run, primeReview: { state: 'unavailable' } });
@@ -257,12 +374,13 @@ export function createInstantController(deps: InstantControllerDeps) {
     }
     if (run.primeReview.state !== 'queued' || reviewing) return;
     if (drafting) { reviewDeferredForDraft = true; return; }
-    if ((await load()).some(candidate => candidate.queue.tasks.some(task => task.status === 'running'))) return;
-    if (deps.maxWorkers() < 1 || deps.workerModel() !== run.model || !await scopeCurrent(run)) {
-      // Wait until the original account and Instant model are available, without claiming dispatch.
+    if (reviewing || drafting || persistenceBlocked || stopRequests.has(runId) || deps.canPump?.() === false) return;
+    if (!await scopeCurrent(run)) return; // Hide from other accounts or renamed/moved chats without changing their history.
+    if (!deps.reviewPrime || deps.maxWorkers() < 1 || deps.workerModel() !== run.model) {
+      // Accepted worker answers are already durable. Stop waiting for a model that cannot report.
+      await replace({ ...run, primeReview: { state: 'unavailable' } });
       return;
     }
-    if (reviewing || drafting || persistenceBlocked || stopRequests.has(runId) || deps.canPump?.() === false) return;
     const owner = { runId, cancel: new AbortController() };
     reviewing = owner;
     try {
@@ -318,6 +436,7 @@ export function createInstantController(deps: InstantControllerDeps) {
           continue;
         }
         run = await reconcile(run);
+        run = await beginTaskReview(run);
         if (terminal(run.queue)) { await beginPrimeReview(run); continue; }
         if (deps.maxWorkers() < 1) {
           if (run.queue.status === 'running') await replace({
@@ -326,12 +445,13 @@ export function createInstantController(deps: InstantControllerDeps) {
           });
           continue;
         }
+        if (run.waitForSlot !== undefined && waitingEpoch.get(run.queue.runId) === capacityEpoch) continue;
         while (!stopRequests.has(run.queue.runId) && deps.canPump?.() !== false && !atLiveLimit(run.queue)) {
           const claimed = claimInstantTask(run.queue, now(), randomUUID());
           if (!claimed) break;
           const task = claimed.task;
           const job = jobFor(run, task);
-          const prior = run;
+          const prior = run, admissionEpoch = capacityEpoch;
           run = { ...run, queue: claimed.queue, waitForSlot: undefined, message: undefined };
           await replace(run); // Claim is durable before dispatch; an ambiguous claim is never replayed.
           if (stopRequests.has(run.queue.runId) || deps.canPump?.() === false) {
@@ -342,13 +462,16 @@ export function createInstantController(deps: InstantControllerDeps) {
           try {
             if (deps.workerModel() !== run.model) throw new Error('The selected Instant worker model is no longer available.');
             const runId = run.queue.runId;
+            if (task.attempt && !job.correction?.priorRef) throw new Error('Original worker allocation missing. Correction was not sent.');
             const ref = await deps.dispatch(job, () => !stopRequests.has(runId));
+            waitingEpoch.delete(run.queue.runId);
             run = { ...run, refs: { ...run.refs, [job.assignmentId]: ref } };
           } catch (error) {
             if (deps.isCapacityError?.(error)) {
               // This class is emitted only before any broker staging, never for a provider refusal.
-              // A broker event can wake this sooner; the timer also covers a normal chat ending.
-              await replace({ ...prior, waitForSlot: now() + LOCAL_CAPACITY_RECHECK, message: 'Waiting for an available worker slot.' });
+              // Wait for an actual capacity or completion notification, not a periodic recheck.
+              waitingEpoch.set(prior.queue.runId, admissionEpoch);
+              await replace({ ...prior, waitForSlot: 0, message: 'Waiting for an available worker slot.' });
               break;
             }
             run = { ...run, queue: blockInstantTask(run.queue, job.assignmentId, errorNote(error)) };
@@ -367,15 +490,16 @@ export function createInstantController(deps: InstantControllerDeps) {
       // A scheduled start may have crossed its deadline while another run was reconciling.
       // Zero is immediate work, kicked by the caller or broker event, not a timer retry.
       if (wake !== null && !stopRequests.has(run.queue.runId)) {
-        const deadline = Math.max(wake, run.waitForSlot ?? 0);
-        if (deadline > 0) at = Math.min(at, deadline);
+        // Only a user-selected start time arms a timer. Capacity waits and running workers
+        // are resumed by real events, never by polling or an overdue timer.
+        if (wake > 0 && run.waitForSlot === undefined) at = Math.min(at, wake);
       }
     }
     deps.wake(Number.isFinite(at) ? at : null);
   }
 
   return {
-    async draft(raw: InstantDraftRequest): Promise<InstantDraftView> {
+    async draft(raw: InstantDraftRequest): Promise<InstantComposerReply> {
       const request = instantDraftRequestSchema.parse(raw);
       const concurrency = request.concurrency ?? deps.maxWorkers();
       ensureWorkerCount(concurrency);
@@ -394,7 +518,9 @@ export function createInstantController(deps: InstantControllerDeps) {
           scope = { ...pin, sessionId: request.sessionId, conversationId: current.conversationId };
         }
         if (profileId() !== pin.profileId) throw new Error('The active profile changed before planning.');
-        const plan = instantPlanSchema.parse(await deps.draftPlan(request.idea, concurrency, workerModel));
+        const candidate = await deps.draftPlan(request.idea, concurrency, workerModel);
+        const nonPlan = instantNonPlanSchema.safeParse(candidate);
+        const plan = nonPlan.success ? null : instantPlanSchema.parse(candidate);
         if (profileId() !== pin.profileId || (scope.sessionId !== null && !await scopeCurrent(scope))) {
           throw new Error('The chat changed during planning. Generate a new plan.');
         }
@@ -403,6 +529,8 @@ export function createInstantController(deps: InstantControllerDeps) {
             (scope.sessionId !== null || (draft.projectId === pin.projectId && draft.profileId === pin.profileId));
           if (sameComposer || now() - draft.createdAt > DRAFT_TTL) drafts.delete(key);
         }
+        if (nonPlan.success) return nonPlan.data;
+        if (!plan) throw new Error('No valid Instant plan; nothing was queued.');
         if (drafts.size >= MAX_RUNS) {
           const oldest = drafts.keys().next();
           if (!oldest.done) drafts.delete(oldest.value);
@@ -442,7 +570,7 @@ export function createInstantController(deps: InstantControllerDeps) {
           });
         }
         const target = draft.sessionId === null
-          ? await deps.openChat?.(draft, stillCurrent)
+          ? await deps.openChat?.({ ...draft, tasks: structuredClone(draft.plan.tasks) }, stillCurrent)
           : draft;
         if (!target) throw new Error('Instant Mode could not start this new chat.');
         return await serial(async () => {
@@ -464,13 +592,13 @@ export function createInstantController(deps: InstantControllerDeps) {
           if (current.some(run => run.sessionId === sessionId && !terminal(run.queue))) {
             throw new Error('Finish or cancel this chat’s existing Instant run first.');
           }
-          const retained = current.filter(run => run.sessionId !== sessionId);
+          const retained = current;
           const active = retained.filter(run => !terminal(run.queue));
           if (active.length >= MAX_RUNS) throw new Error('Too many active Instant runs.');
           const historySlots = MAX_RUNS - 1 - active.length;
           const past = historySlots ? retained.filter(run => terminal(run.queue)).slice(-historySlots) : [];
-          const queue = controlInstantQueue(createInstantQueue(draft.plan, request.concurrency, randomUUID(), request.notBefore ?? 0), 'approve');
-          const run = { ...scope, model: draft.model, queue, refs: {}, primeReview: { state: 'queued' as const } };
+          const queue = controlInstantQueue(createInstantQueue(draft.plan, request.concurrency, randomUUID(), request.notBefore ?? 0, !!deps.reviewTask), 'approve');
+          const run = { ...scope, createdAt: now(), updatedAt: now(), model: draft.model, queue, refs: {}, primeReview: { state: 'queued' as const } };
           try { await save([...active, ...past, run]); }
           catch (error) {
             // A Start that failed its durable write was never authorized to execute in this app.
@@ -484,9 +612,20 @@ export function createInstantController(deps: InstantControllerDeps) {
         });
       } finally { opening.delete(request.planId); }
     },
+    history(sessionId: string): Promise<InstantView[]> {
+      return serial(async () => {
+        const profile = profileId();
+        const snapshot = await load();
+        const current = await deps.session(sessionId).catch(() => null);
+        if (!current || profileId() !== profile) return [];
+        return snapshot.filter(run => run.sessionId === sessionId && run.profileId === profile &&
+          run.conversationId === current.conversationId && run.projectId === current.projectId)
+          .map(view);
+      });
+    },
     status(sessionId: string): Promise<InstantView | null> {
       return serial(async () => {
-        const run = (await load()).find(candidate => candidate.sessionId === sessionId && candidate.profileId === profileId());
+        const run = [...await load()].reverse().find(candidate => candidate.sessionId === sessionId && candidate.profileId === profileId());
         if (!run) return null;
         return await scopeCurrent(run) ? view(run) : terminal(run.queue) ? null : staleView(run);
       });
@@ -495,17 +634,23 @@ export function createInstantController(deps: InstantControllerDeps) {
       const request = instantControlRequestSchema.parse(raw);
       const stop = request.action === 'pause' || request.action === 'cancel';
       if (stop) stopRequests.set(request.runId, (stopRequests.get(request.runId) ?? 0) + 1);
-      if (stop && reviewing?.runId === request.runId) reviewing.cancel.abort();
+      if (stop && reviewing?.runId === request.runId && (request.action === 'cancel' || !reviewing.dispatchId)) reviewing.cancel.abort();
       try {
         return await serial(async () => {
           const run = (await load()).find(candidate => candidate.queue.runId === request.runId && candidate.profileId === profileId());
           if (!run) throw new Error('Instant run not found.');
           let queue: InstantQueue;
           if (request.action === 'accept-result' || request.action === 'reject-result') {
+            if (run.queue.primeReviewed && !run.queue.tasks.some(t => t.dispatchId === request.dispatchId && t.reviewState === 'manual'))
+              throw new Error('This task is not awaiting manual inspection.');
             if (!request.dispatchId || !run.queue.tasks.some(task => task.dispatchId === request.dispatchId && task.status === 'review'))
               throw new Error('This task is not awaiting review.');
             if (!await scopeCurrent(run)) throw new Error('The original chat or project changed.');
             const accepted = request.action === 'accept-result';
+            const task = run.queue.tasks.find(item => item.dispatchId === request.dispatchId)!;
+            if (accepted && task.resultFormat === 'json-object' && task.report && checkInstantTextResult(jobFor(run, task), task.report) === false) {
+              throw new Error('This result failed the required format check and cannot be accepted.');
+            }
             queue = reviewInstantTask(run.queue, request.dispatchId, accepted, accepted ? 'Accepted by the user.' : 'Rejected by the user.');
           } else {
             if (request.action === 'resume') {
@@ -514,6 +659,7 @@ export function createInstantController(deps: InstantControllerDeps) {
             }
             queue = controlInstantQueue(run.queue, request.action);
           }
+          if (request.action === 'resume' || request.action === 'cancel') waitingEpoch.delete(run.queue.runId);
           const next: Run = { ...run, queue, message: undefined };
           await replace(next);
           if (request.action === 'cancel') {
@@ -542,7 +688,7 @@ export function createInstantController(deps: InstantControllerDeps) {
       return serial(async () => {
         if (persistenceBlocked || deps.canPump?.() === false || deps.maxWorkers() < 1) return false;
         const run = (await load()).find(candidate => candidate.queue.tasks.some(task => task.dispatchId === assignmentId));
-        if (!run || terminal(run.queue) || run.sendPermits?.includes(assignmentId) ||
+        if (!run || run.queue.status !== 'running' || run.sendPermits?.includes(assignmentId) ||
             stopRequests.has(run.queue.runId) || !await scopeCurrent(run)) return false;
         const task = run.queue.tasks.find(item => item.dispatchId === assignmentId);
         if (!task || task.status !== 'running') return false;
@@ -559,6 +705,7 @@ export function createInstantController(deps: InstantControllerDeps) {
         return current() && await scopeCurrent(run) && current();
       }).catch(() => false);
     },
+    capacityReleased(): void { capacityEpoch += 1; },
     tick(): Promise<void> { return serial(pump); }
   };
 }

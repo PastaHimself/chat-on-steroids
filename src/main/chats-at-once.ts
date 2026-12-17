@@ -51,6 +51,8 @@ let resumedAt = 0;
 const listeners = new Set<() => void>();
 export function onChatsAtOnceChange(listener: () => void): () => void { listeners.add(listener); return () => listeners.delete(listener); }
 function changed(): void { for (const listener of listeners) listener(); }
+/** A browser turn or the last tool ended; waiting dispatchers may reevaluate their slot. */
+export function noteChatCapacityReleased(): void { changed(); }
 
 export function chatsAtOnceLimit(): number {
   const limit = getConfig().multiAgent.chatsAtOnce ?? 0;

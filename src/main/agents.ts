@@ -17,6 +17,7 @@ import { randomUUID } from 'node:crypto';
 import type { AgentInfo, AgentMessage, AgentState, ReasoningEffort, SwarmState } from '../shared/session.js';
 import { REASONING_EFFORTS, isReasoningEffort } from '../shared/session.js';
 import { DEFAULT_INSTANT_MAX_WORKERS } from '../shared/types.js';
+import { fitInstantTerminalReport } from '../shared/instant-plan.js';
 import { getConfig } from './config.js';
 import { automaticPauseRefusal, setWorkerSlotSource, workerSlotsRefusal } from './chats-at-once.js';
 import { liveConnectorName } from './mcp/surfaces.js';
@@ -58,7 +59,7 @@ const MAX_INBOX_OFFER_CHARS = 32_000;
  * a couple of corrections.
  */
 export const MAX_BATCH_MESSAGES = 16;
-const MAX_TASK_CHARS = 4000;
+export const MAX_AGENT_TASK_CHARS = 4000;
 /**
  * A Goal step reviewer's brief or next-step message (#1832), at most. It carries the step's net
  * diffs, so it is written by the app and never by a model, and it is far from a ChatGPT message's own limit.
@@ -1655,7 +1656,7 @@ export function freeWorkerSlots(runId?: string): number {
  * admission cannot: two independent primes may stage concurrently, so ignoring an unpublished
  * reservation here would let both calls accept the same final global slot.
  */
-function globalOccupiedWorkerSlots(instantOnly = false): number {
+export function globalOccupiedWorkerSlots(instantOnly = false): number {
   let occupied = 0;
   for (const run of runs.values()) {
     for (const agent of run.agents.values()) {
@@ -1723,7 +1724,7 @@ export function isReviewerConversation(conversationId: string | null | undefined
  * An unattributed call cannot safely be treated as an ordinary chat during an active assignment. */
 export function instantReaderRestricted(conversationId: string | null | undefined): boolean {
   return allFamilies().some(owner => [...owner.agents.values()].some(member =>
-    member.info.instant?.mode === 'json-object' && (conversationId
+    (member.info.instant?.mode === 'json-object' || member.info.instant?.correctionOnly === true || member.info.instant?.readOnly === true) && (conversationId
       ? member.info.conversationId === conversationId
       : occupiesSlot(member.info.state) && !unpublishedAgents.has(member))));
 }
@@ -2292,7 +2293,7 @@ export function spawn(input: SpawnInput, options: SpawnOptions = {}): SpawnResul
   const planned = input.workers.map((worker, index) => {
     const task = worker.task.trim();
     if (!task) throw new AgentError(`Worker ${index + 1} has no task. Every worker needs one.`);
-    if (task.length > (worker.reviewer ? REVIEW_TEXT_CHARS : MAX_TASK_CHARS)) throw new AgentError(`Worker ${index + 1}'s task is too long`);
+    if (task.length > (worker.reviewer ? REVIEW_TEXT_CHARS : MAX_AGENT_TASK_CHARS)) throw new AgentError(`Worker ${index + 1}'s task is too long`);
     const label = worker.label?.trim() || (worker.reviewer ? 'Reviewer' : '');
     if (label.length > MAX_LABEL_CHARS) {
       throw new AgentError(`Worker ${index + 1}'s label is too long (limit ${MAX_LABEL_CHARS} characters)`);
@@ -2530,7 +2531,7 @@ function matchExistingRequest(
     const found = live.find(
       (agent) =>
         !taken.has(agent) && worker.instant?.assignmentId === agent.info.instant?.assignmentId &&
-        worker.instant?.mode === agent.info.instant?.mode && worker.instant?.sessionId === agent.info.instant?.sessionId &&
+        worker.instant?.mode === agent.info.instant?.mode && worker.instant?.correctionOnly === agent.info.instant?.correctionOnly && worker.instant?.readOnly === agent.info.instant?.readOnly && worker.instant?.sessionId === agent.info.instant?.sessionId &&
         worker.instant?.projectId === agent.info.instant?.projectId &&
         (shape(agent.info.label, agent.info.task, agent.info.model, agent.info.reasoningEffort) ===
           shape(worker.label || agent.info.id, worker.task, worker.model, worker.reasoningEffort) ||
@@ -3567,7 +3568,10 @@ export function stageWorkerConversationFinish(conversationId: string, result: st
   const acknowledged = agent.queue
     .filter((message) => message.ackedAt === null && message.offeredAt !== null && !message.offeredOnFinish)
     .map((message) => message.id);
-  return stageFinish(agent, result, acknowledged);
+  const report = agent.info.instant
+    ? fitInstantTerminalReport(result, agent.info.instant.assignmentId, MAX_MESSAGE_CHARS)
+    : result;
+  return stageFinish(agent, report, acknowledged);
 }
 
 /**
@@ -3979,7 +3983,7 @@ function beginRevival(agent: Agent, label?: string): WorkerAssignment {
   if (label !== undefined) agent.info.label = label;
   agent.info.task = agent.queue
     .filter((message) => message.ackedAt === null && !message.offeredViaRevival)
-    .map((message) => message.text).join('\n\n').slice(0, MAX_TASK_CHARS);
+    .map((message) => message.text).join('\n\n').slice(0, MAX_AGENT_TASK_CHARS);
   agent.info.result = null;
   agent.info.state = 'waking';
   // `sleptAt` stays: the worker is still stopped while waking, and that timestamp is what tells

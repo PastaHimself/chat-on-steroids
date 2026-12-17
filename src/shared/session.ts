@@ -1052,6 +1052,8 @@ export interface AgentInfo {
   /** App-owned one-shot Instant assignment. JSON jobs permit only a narrow set of read tools. */
   instant?: Readonly<{
     mode: 'manual' | 'json-object';
+    correctionOnly?: true;
+    readOnly?: true;
     assignmentId: string;
     sessionId: string;
     projectId: string | null;

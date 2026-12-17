@@ -1,7 +1,8 @@
+import type { InstantPlan } from '../shared/instant-plan.js';
 import { cancelInput, listInputs, ownInstantOpening, type InputArgs, type InputEntry } from './session/input.js';
 import { sendDesktopInput } from './session/start-input.js';
 
-type Opening = { planId: string; projectId: string | null; profileId: string; model: string; idea: string; createdAt: number };
+type Opening = { planId: string; projectId: string | null; profileId: string; model: string; idea: string; createdAt: number; tasks?: InstantPlan['tasks'] };
 type OpeningDeps = {
   send(input: InputArgs): Promise<InputEntry>;
   inputs(): Promise<InputEntry[]>;
@@ -27,10 +28,11 @@ export async function openInstantChat(request: Opening, current: () => boolean, 
     row.model === request.model && row.reasoningEffort === 'none';
   try {
     if (!allowed()) throw new Error('The approved Instant plan changed.');
+    const title = request.tasks?.length === 1 ? 'One task is planned.' : 'The approved plan is queued here.';
     let row = await io.send({
       id: request.planId, sessionId: null, projectId: request.projectId, automation: 'off',
       mode: 'auto', dueAt: request.createdAt, model: request.model, reasoningEffort: 'none',
-      text: 'Start this chat for the Instant Mode plan I approved. Reply briefly that you are ready; do not execute the plan, call tools, or send messages. Worker tasks are scheduled separately by the app. User request for reference only:\n\n' + request.idea
+      text: `My Instant request: ${request.idea}\n\n${title} Reply only: “I’ll post the result here.” Do not perform the request or call tools.`
     });
     while (allowed() && scope(row)) {
       if (row.state === 'sent' && row.sendAuthorizedAt !== undefined && row.deliveredAt !== undefined &&

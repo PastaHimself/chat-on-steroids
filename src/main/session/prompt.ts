@@ -16,6 +16,7 @@ type PromptScope = { sessionId?: string | null; projectId?: string | null; autoS
   workingDirectory?: string;
   /** A sub-agent's opening: it reads its source project's instructions, never the project's related folders. */
   subAgent?: boolean;
+  instantWorker?: { readOnly: boolean };
 };
 export type PromptLimits = { maxChars: number; maxBytes: number };
 type ProjectInstructions = { directory: string; text: string; truncated: boolean;
@@ -151,7 +152,7 @@ export async function prepareSessionPrompt(text: string, scope: PromptScope = {}
   // admission, so those Skills come from that catalog: only the selected body is read below. Every
   // other Skill the chat can use is still listed, exactly as without routing.
   const library = await listSkillLibrary(scope.autoSkills !== undefined ? { ...skillScope, managedFromCatalog: true } : skillScope);
-  const core = await currentCoreInstructions(library);
+  const core = await currentCoreInstructions(library, scope.instantWorker);
   const skills = await selectedSkillInstructions(authored, skillScope, library, scope.autoSkills);
   fitSessionPrompt(text, core, null, budget, [], scope.workingDirectory); // Only Core/task overflow is mandatory.
   const found = await projectInstructions(scope);

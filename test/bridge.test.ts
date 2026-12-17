@@ -7685,6 +7685,26 @@ describe('delivering a bootstrap', () => {
         const sent = await request('POST', '/commands/step', { body: step });
         expect(grant).toHaveBeenCalledWith('approved:review', runId, 'worker-1', 'send');
         expect(sent.body).toMatchObject({ ok: mode === 'authorized', instantAuthorized: mode === 'authorized' });
+        if (mode === 'authorized') {
+          expect(redeemed.body.command.text).toContain('final assistant reply');
+          expect(redeemed.body.command.text).not.toContain('action=finish');
+          const workerChat = randomUUID();
+          const ack = await request('POST', '/commands/ack', { body: {
+            id, client: 'instant-page', agent: 'worker-1', status: 'sent', conversationId: workerChat
+          } });
+          expect(ack.status).toBe(200);
+          const now = Date.now(), turnId = 'instant-worker-settled';
+          const text = 'RESULT: INSTANT_DONE approved:review\nCHANGES: {"answer":"reviewed"}\nVALIDATION: Confirmed fixture\nBLOCKERS: none';
+          const body = { conversationId: workerChat, events: [
+            { kind: 'turn_start', time: now, turnId },
+            { kind: 'assistant_message', time: now + 1, turnId, messageId: 'instant-final', text, final: true },
+            { kind: 'turn_end', time: now + 2, turnId, outcome: 'completed' }
+          ] };
+          expect((await request('POST', '/events', { body })).status).toBe(200);
+          expect((await request('POST', '/events', { body })).status).toBe(200);
+          expect(swarmStateForCaller({ conversationId }).agents.find(worker => worker.id === 'worker-1'))
+            .toMatchObject({ state: 'sleeping', result: text });
+        }
       } finally { setInstantSendAuthority(null); }
     }
   );

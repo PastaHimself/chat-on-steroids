@@ -11,7 +11,13 @@ const worker = z.string().min(1).max(128).refine(id => id.trim() === id);
 const evidence = z.string().trim().min(1).max(4000);
 const queueTask = instantTaskSchema.extend({
   status: z.enum(['pending', 'running', 'review', 'passed', 'blocked', 'cancelled']),
-  dispatchId: z.string().min(1).max(97).optional(),
+  dispatchId: z.string().min(1).max(100).optional(),
+  // A correction is a new allocation of the SAME approved task. Never reuse its send permit.
+  attempt: z.number().int().min(1).max(2).optional(),
+  previousReport: evidence.optional(),
+  feedback: z.string().trim().min(1).max(1000).optional(),
+  reviewState: z.enum(['submitted', 'manual']).optional(),
+  reviewReason: z.string().trim().min(1).max(1000).optional(),
   workerId: worker.optional(),
   report: evidence.optional(),
   note: evidence.optional()
@@ -29,9 +35,11 @@ export const instantQueueSchema = z.object({
   status: z.enum(['approval', 'running', 'paused', 'blocked', 'completed', 'cancelled']),
   maxWorkers: instantWorkerCountSchema,
   notBefore: timestamp,
+  // New runs opt in at Start. Old saved runs keep their original approval semantics.
+  primeReviewed: z.literal(true).optional(),
   tasks: z.array(queueTask)
-}).strict().refine(({ runId, status, maxWorkers, tasks }) => {
-  const plan = { tasks: tasks.map(({ id, task, verify, dependsOn, resultFormat }) => ({ id, task, verify, dependsOn, resultFormat })) };
+}).strict().refine(({ runId, status, maxWorkers, tasks, primeReviewed }) => {
+  const plan = { tasks: tasks.map(({ id, task, verify, dependsOn, resultFormat, readOnly }) => ({ id, task, verify, dependsOn, resultFormat, readOnly })) };
   if (!instantPlanSchema.safeParse(plan).success) return false;
   const running = tasks.filter(task => task.status === 'running');
   if (running.length > maxWorkers || new Set(running.map(task => task.workerId)).size !== running.length) return false;
@@ -40,13 +48,18 @@ export const instantQueueSchema = z.object({
     if (tasks.some(task => ['pending', 'running', 'review'].includes(task.status))) return false;
   } else {
     if (tasks.some(task => task.status === 'cancelled')) return false;
-    if ((status === 'blocked') !== tasks.some(task => task.status === 'blocked')) return false;
+    const blocked = tasks.some(task => task.status === 'blocked');
+    if ((status === 'blocked') !== (blocked && (!primeReviewed || !canStillProgress(tasks)))) return false;
   }
   if ((status === 'completed') !== tasks.every(task => task.status === 'passed')) return false;
   return tasks.every(task => {
     const dispatched = task.dispatchId !== undefined;
     if (dispatched !== (task.workerId !== undefined)) return false;
-    if (dispatched && (task.dispatchId !== `${runId}:${task.id}` || !dependenciesPassed(task, tasks))) return false;
+    if (task.reviewState && (!primeReviewed || task.status !== 'review')) return false;
+    if ((task.reviewState === 'manual') !== !!task.reviewReason) return false;
+    if (task.attempt && (!primeReviewed || !task.previousReport || !task.feedback)) return false;
+    if (!task.attempt && (task.previousReport || task.feedback)) return false;
+    if (dispatched && (task.dispatchId !== instantAttemptId(runId, task.id, task.attempt) || !dependenciesPassed(task, tasks))) return false;
     switch (task.status) {
       case 'pending': return !dispatched && !task.report && !task.note;
       case 'running': return dispatched && !task.report && !task.note;
@@ -59,9 +72,18 @@ export const instantQueueSchema = z.object({
 }, 'Inconsistent Instant queue.');
 export type InstantQueue = z.infer<typeof instantQueueSchema>;
 
-export function createInstantQueue(plan: InstantPlan, maxWorkers: number, runId: string, notBefore = 0): InstantQueue {
+export function instantAttemptId(runId: string, taskId: string, attempt = 0): string {
+  return `${runId}${attempt ? '_r' + attempt : ''}:${taskId}`;
+}
+
+function canStillProgress(tasks: InstantQueueTask[]): boolean {
+  return tasks.some(t => t.status === 'running' || t.status === 'review' ||
+    (t.status === 'pending' && dependenciesPassed(t, tasks)));
+}
+
+export function createInstantQueue(plan: InstantPlan, maxWorkers: number, runId: string, notBefore = 0, primeReviewed = false): InstantQueue {
   return instantQueueSchema.parse({
-    runId, maxWorkers, notBefore, status: 'approval',
+    runId, maxWorkers, notBefore, status: 'approval', ...(primeReviewed ? { primeReviewed: true } : {}),
     tasks: instantPlanSchema.parse(plan).tasks.map(task => ({ ...task, status: 'pending' }))
   });
 }
@@ -70,7 +92,7 @@ export function controlInstantQueue(queue: InstantQueue, action: InstantQueueAct
   if (queue.status === 'completed' || queue.status === 'cancelled') return queue;
   if (action === 'cancel') {
     const tasks = queue.tasks.map(task => task.status === 'passed' || task.status === 'blocked'
-      ? task : { ...task, status: 'cancelled' as const });
+      ? task : { ...task, reviewState: undefined, reviewReason: undefined, status: 'cancelled' as const });
     return { ...queue, tasks, status: 'cancelled' };
   }
   if (action === 'approve' && queue.status === 'approval') return { ...queue, status: 'running' };
@@ -102,7 +124,7 @@ export function claimInstantTask(queue: InstantQueue, now: number, workerId: str
   if (queue.tasks.some(task => task.status === 'running' && task.workerId === workerId)) return null;
   const ready = nextReady(queue);
   if (!ready) return null;
-  const task: ClaimedTask = { ...ready, status: 'running', dispatchId: `${queue.runId}:${ready.id}`, workerId };
+  const task: ClaimedTask = { ...ready, status: 'running', dispatchId: instantAttemptId(queue.runId, ready.id, ready.attempt), workerId };
   return { queue: replaceTask(queue, task), task };
 }
 
@@ -111,7 +133,9 @@ export function blockInstantTask(queue: InstantQueue, dispatchId: string, reason
   if (!task || (task.status !== 'running' && task.status !== 'review')) return queue;
   const detail = evidence.safeParse(reason);
   const note = detail.success ? detail.data : 'Unable to verify this assignment. Check the worker before starting a new run.';
-  return { ...replaceTask(queue, { ...task, status: 'blocked', note }), status: 'blocked' };
+  const next = replaceTask(queue, { ...task, status: 'blocked', reviewState: undefined, reviewReason: undefined, note });
+  if (!queue.primeReviewed || !canStillProgress(next.tasks)) next.status = 'blocked';
+  return next;
 }
 
 export function reportInstantTask(queue: InstantQueue, dispatchId: string, workerId: string, report: string): InstantQueue {
@@ -130,8 +154,20 @@ export function reviewInstantTask(queue: InstantQueue, dispatchId: string, passe
   if (!proof.success || !timestamp.safeParse(notBefore).success) {
     return blockInstantTask(queue, dispatchId, 'Missing or invalid verification. The queue did not advance.');
   }
-  const next = replaceTask(queue, { ...task, status: 'passed', note: proof.data });
+  const next = replaceTask(queue, { ...task, status: 'passed', reviewState: undefined, reviewReason: undefined, note: proof.data });
   next.notBefore = Math.max(queue.notBefore, notBefore);
   if (next.tasks.every(item => item.status === 'passed')) next.status = 'completed';
+  else if (queue.primeReviewed && next.tasks.some(item => item.status === 'blocked') && !canStillProgress(next.tasks)) next.status = 'blocked';
   return next;
+}
+
+/** Only a valid report (never an uncertain dispatch) can create a scoped evidence correction. */
+export function correctInstantTask(queue: InstantQueue, dispatchId: string, feedback: string): InstantQueue {
+  const task = queue.tasks.find(t => t.dispatchId === dispatchId);
+  if (!queue.primeReviewed || task?.status !== 'review' || !task.report) return queue;
+  if (!feedback.trim() || feedback.length > 1000) return blockInstantTask(queue, dispatchId, 'Invalid correction request.');
+  if ((task.attempt ?? 0) >= 2) return blockInstantTask(queue, dispatchId, 'Correction limit reached: ' + feedback);
+  return replaceTask(queue, { ...task, status: 'pending', attempt: (task.attempt ?? 0) + 1,
+    previousReport: task.report, feedback: feedback.trim(), dispatchId: undefined, workerId: undefined,
+    report: undefined, note: undefined, reviewState: undefined, reviewReason: undefined });
 }

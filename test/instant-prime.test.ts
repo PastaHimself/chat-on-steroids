@@ -1,5 +1,11 @@
+import type { InstantComposerReply, InstantDraftView } from '../src/main/instant-controller.js';
 import { expect, it, vi } from 'vitest';
 import { createInstantController, type InstantControllerDeps } from '../src/main/instant-controller.js';
+
+function requirePlan(reply: InstantComposerReply): InstantDraftView {
+  if (!('planId' in reply)) throw new Error('Expected a task plan');
+  return reply;
+}
 
 const task = { id: 'one', task: 'Report the version.', verify: 'Cite its manifest.', dependsOn: [] };
 const scope = { sessionId: 'session', projectId: null };
@@ -28,7 +34,7 @@ function harness(initial: unknown = null) {
 }
 
 async function reachReview(run: ReturnType<typeof createInstantController>) {
-  const { planId } = await run.draft({ ...scope, idea: 'Check the version.', concurrency: 2 });
+  const { planId } = requirePlan(await run.draft({ ...scope, idea: 'Check the version.', concurrency: 2 }));
   const { runId } = await run.start({ planId, concurrency: 2 });
   await run.tick();
   await run.tick();

@@ -1,4 +1,4 @@
-import { instantController, requestInstantPump, startInstantRuntime } from './instant-runtime.js';
+import { instantController, onInstantChange, requestInstantCapacityPump, requestInstantPump, startInstantRuntime } from './instant-runtime.js';
 import { instantControlRequestSchema, instantDraftRequestSchema, instantStartRequestSchema } from './instant-controller.js';
 import { appBrand } from './app-brand.js';
 import { conversationIdFromChatUrl } from '../shared/chat-url.js';
@@ -862,10 +862,16 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     return run;
   });
   handle('instant:status', async payload => instantController.status(z.string().min(1).max(128).parse(payload)));
+  handle('instant:history', async payload => instantController.history(z.string().min(1).max(128).parse(payload)));
   handle('instant:control', async payload => {
     const run = await instantController.control(instantControlRequestSchema.parse(payload));
     requestInstantPump();
     return run;
+  });
+  onInstantChange(sessionId => {
+    const target = getWindow();
+    if (!target || target.isDestroyed() || target.webContents.isDestroyed()) return;
+    target.webContents.send('instant:changed', sessionId);
   });
   startInstantRuntime();
 
@@ -1025,7 +1031,9 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     }, publishBridgePortChange);
     // A higher limit can immediately release a queued Instant step without waiting for another chat event.
     if (before.multiAgent.instantMaxWorkers !== next.multiAgent.instantMaxWorkers ||
-        instantWorkerLimit(before.multiAgent) !== instantWorkerLimit(next.multiAgent)) requestInstantPump();
+        instantWorkerLimit(before.multiAgent) !== instantWorkerLimit(next.multiAgent) ||
+        before.multiAgent.globalMaxWorkers !== next.multiAgent.globalMaxWorkers ||
+        before.multiAgent.chatsAtOnce !== next.multiAgent.chatsAtOnce) requestInstantCapacityPump();
     // Renderer palette changes are immediate, so keep OS/Electron-owned chrome in lock-step too.
     // Without this, selecting Dark on macOS left the title bar, menus and file picker in the
     // system theme until restart (and startup still defaulted to system before index.ts applies it).

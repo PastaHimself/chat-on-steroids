@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { JSDOM } from 'jsdom';
-import type { InstantControlRequest, InstantDraftRequest, InstantStartRequest, InstantView } from '../src/main/instant-controller.js';
+import type { InstantComposerReply, InstantControlRequest, InstantDraftRequest, InstantStartRequest, InstantView } from '../src/main/instant-controller.js';
 
 let dom: JSDOM;
 beforeEach(() => {
@@ -28,9 +28,12 @@ const view: InstantView = { ...scope, maxWorkers: 2, runId: 'run', status: 'runn
 
 async function setup({ existing = null, limit = 2, fresh = false }: { existing?: InstantView | null; limit?: number | string; fresh?: boolean } = {}) {
   const { initInstantInline } = await import('../src/renderer/instant-inline.js');
+  let listener: ((sessionId: string) => void) | undefined;
   const api = {
+    instantHistory: vi.fn((_id: string) => ok(existing ? [existing] : [])),
+    onInstantChange: vi.fn((cb: (id: string) => void) => { listener = cb; return () => { listener = undefined; }; }),
     instantStatus: vi.fn((_id: string) => ok(existing)),
-    instantPlan: vi.fn((_request: InstantDraftRequest) => ok(plan)),
+    instantPlan: vi.fn((_request: InstantDraftRequest) => ok<InstantComposerReply>(plan)),
     instantStart: vi.fn((_request: InstantStartRequest) => ok(view)),
     instantControl: vi.fn((_request: InstantControlRequest) => ok(view))
   };
@@ -50,14 +53,15 @@ async function setup({ existing = null, limit = 2, fresh = false }: { existing?:
   inline.arm();
   composer().value = 'Improve tests';
   await settle();
-  return { api, inline, consumed, bound, submit, owned };
+  return { api, inline, consumed, bound, submit, owned, changed: (id: string) => listener?.(id) };
 }
 
-it('uses the existing composer and non-modal dock, renders actual task and schedule details, and requires one explicit start', async () => {
+it('uses the existing composer and the conversation transcript, not the dock, renders actual task and schedule details, and requires one explicit start', async () => {
   const { api, consumed, submit } = await setup();
   expect(api.instantStatus).toHaveBeenCalledWith(scope.sessionId);
   expect(api.instantPlan).not.toHaveBeenCalled();
-  expect($('Panel').closest('#composerDock')).not.toBeNull();
+  expect($('Panel').closest('#composerDock')).toBeNull();
+  expect($('Panel').closest('#timelineContent')).not.toBeNull();
   expect($('Panel').closest('dialog')).toBeNull();
   expect($('ChatTarget')).toBeNull();
   expect($('Idea')).toBeNull();
@@ -68,9 +72,8 @@ it('uses the existing composer and non-modal dock, renders actual task and sched
   expect($('Tasks').querySelector('img')).toBeNull();
   expect($('Tasks').textContent).toContain(task.task);
   expect($('Tasks').textContent).toContain(task.verify);
-  expect($('Tasks').textContent).toContain('After: t1');
-  expect($('Tasks').textContent).toContain('JSON format only');
-  expect($('Tasks').textContent).toContain('You review this result.');
+  expect($('Tasks').textContent).toContain('After step: 1');
+  expect($('Tasks').textContent).not.toContain('You review this result.');
   expect($<HTMLDetailsElement>('PlanDetails').open).toBe(true);
   expect($('Status').textContent).toContain('Instant prime + 2 workers');
   expect($('Next').hidden).toBe(false);
@@ -85,6 +88,25 @@ it('uses the existing composer and non-modal dock, renders actual task and sched
   expect(consumed).toHaveBeenCalledTimes(1);
   expect($('Tasks').textContent).not.toContain('private-slot-id');
   expect($('Start').hidden).toBe(true);
+});
+
+it('shows a clarification inline without exposing plan or worker controls', async () => {
+  const { api, inline, consumed, submit } = await setup();
+  const text = '<img src=x onerror=alert()> Plain text only.';
+  api.instantPlan.mockImplementationOnce(() => ok({ kind: 'clarification', text }));
+  submit(); await settle();
+  expect($('Message').hidden).toBe(false);
+  expect($('Message').textContent).toBe(text);
+  expect($('Message').querySelector('img')).toBeNull();
+  expect($('Start').hidden).toBe(true);
+  expect($('Next').hidden).toBe(true);
+  expect($('Schedule').hidden).toBe(true);
+  expect($('Error').hidden).toBe(true);
+  expect(api.instantStart).not.toHaveBeenCalled();
+  expect(consumed).not.toHaveBeenCalled();
+  composer().value += ' changed';
+  inline.inputChanged();
+  expect($('Message').hidden).toBe(true);
 });
 
 it('limits workers to the configured cap and rejects invalid schedules before handing off epoch milliseconds', async () => {
@@ -222,15 +244,145 @@ it('does not adopt a cross-project receipt or clear its draft', async () => {
   expect($('Error').textContent).toBe('Operation failed');
 });
 
-it('keeps polling for an advisory prime summary after the worker plan completes', async () => {
+it('refreshes only when the selected chat changes, not on a timer; places the final answer in the normal transcript safely', async () => {
   vi.useFakeTimers();
-  const { api } = await setup({ existing: { ...view, status: 'completed', primeReviewState: 'submitted' } });
+  const { api, inline, changed } = await setup({ existing: { ...view, status: 'completed', primeReviewState: 'submitted' } });
   expect($('PrimeText').textContent).toContain('Waiting');
   expect($('New').hidden).toBe(true);
-  api.instantStatus.mockResolvedValueOnce(await ok({ ...view, status: 'completed', primeReviewState: 'complete', primeSummary: '<img src=x>' }));
-  await vi.advanceTimersByTimeAsync(2100);
-  expect($('PrimeTitle').textContent).toContain('advisory');
-  expect($('Prime').querySelector('img')).toBeNull();
-  expect($('PrimeText').textContent).toBe('<img src=x>');
-  expect($('New').hidden).toBe(false);
+  await vi.advanceTimersByTimeAsync(180_000);
+  changed('unrelated'); await settle();
+  expect(api.instantStatus).toHaveBeenCalledTimes(1);
+  const completed = { ...view, status: 'completed' as const, primeReviewState: 'complete' as const, primeSummary: '<img src=x>' };
+  api.instantStatus.mockResolvedValueOnce(await ok(completed));
+  api.instantHistory.mockResolvedValueOnce(await ok([completed]));
+  changed(scope.sessionId); await settle();
+  expect($('Panel').hidden).toBe(true);
+  const messages = inline.records(scope.sessionId);
+  expect(messages).toHaveLength(2);
+  expect(messages[1]!.row.querySelector('img')).toBeNull();
+  expect(messages[1]!.row.querySelector('.said .msg')?.textContent).toBe('<img src=x>');
+  expect(inline.records('different-chat')).toHaveLength(0);
+  expect(api.instantControl).not.toHaveBeenCalled();
+  expect(api.instantPlan).not.toHaveBeenCalled();
+});
+
+it('Prime-reviewed tasks never offer human acceptance; showing a correction does not expose a worker report', async () => {
+  const review = { ...view, primeReviewed: true as const, tasks: [{ ...task, status: 'review' as const,
+    workerId: 'worker-2', reviewState: 'submitted' as const, dispatchId: 'run:t1', report: 'private long report',
+    attempt: 2, feedback: '<script>Fix the empty list</script>', previousReport: 'earlier report' }] };
+  const { api } = await setup({ existing: review });
+  expect($('Tasks').textContent).toContain('Prime is checking');
+  expect($('Tasks').textContent).toContain('Fix the empty list');
+  expect($('Tasks').querySelector('script')).toBeNull();
+  expect($('Tasks').querySelector('button')).toBeNull();
+  expect($('Tasks').textContent).not.toContain('private long report');
+  expect(api.instantControl).not.toHaveBeenCalled();
+});
+
+it('coalesces late revisions during a read without losing the last invalidation', async () => {
+  const { api, changed } = await setup({ existing: view });
+  let resolve!: (value: Awaited<ReturnType<typeof api.instantStatus>>) => void;
+  api.instantStatus.mockImplementationOnce(() => new Promise(done => { resolve = done; }));
+  changed(scope.sessionId);
+  changed(scope.sessionId); changed(scope.sessionId);
+  expect(api.instantStatus).toHaveBeenCalledTimes(2);
+  resolve(await ok(view)); await settle();
+  expect(api.instantStatus).toHaveBeenCalledTimes(3);
+});
+
+it('loads more than one finished answer from the ledger, without crossing project or session boundaries', async () => {
+  const { inline, api, changed } = await setup({ existing: view });
+  const result = (runId: string, at: number) => ({ ...view, runId, status: 'completed' as const,
+    notBefore: at, primeSummary: 'Result ' + runId });
+  const old = result('old', 20), newer = result('new', 40);
+  api.instantStatus.mockResolvedValueOnce(await ok(newer));
+  api.instantHistory.mockResolvedValueOnce(await ok([old, newer, { ...old, runId: 'wrong', projectId: 'another-project' }]));
+  changed(scope.sessionId); await settle();
+  const records = inline.records(scope.sessionId);
+  const { mergeInstantMessages } = await import('../src/renderer/instant-inline.js');
+  const native = document.createElement('div'); native.textContent = 'ordinary user turn';
+  const timeline = document.getElementById('timeline')!;
+  timeline.replaceChildren(...mergeInstantMessages([native], records, () => 30));
+  expect(timeline.children[1]?.textContent).toContain('Result old');
+  expect(timeline.children[2]).toBe(native);
+  expect(timeline.lastElementChild?.textContent).toContain('Result new');
+  expect(timeline.textContent).not.toContain('wrong');
+  expect(timeline.querySelectorAll('.instant-local-message')).toHaveLength(4);
+  expect(inline.records(scope.sessionId)[0]!.row).toBe(records[0]!.row);
+});
+
+it('allows a user to verify an action only after the backend explicitly requests manual inspection', async () => {
+  const review = { ...view, primeReviewed: true as const, tasks: [{ ...task, status: 'review' as const,
+    workerId: 'worker-2', reviewState: 'manual' as const, reviewReason: 'Check the artifact', dispatchId: 'run:t1',
+    report: 'RESULT: INSTANT_DONE run:t1\nCHANGES: artifact A\nVALIDATION: compare A\nBLOCKERS: none' }] };
+  const { api } = await setup({ existing: review });
+  expect($('Tasks').textContent).toContain('Check the artifact');
+  expect($('Tasks').textContent).toContain('artifact A');
+  expect($('Tasks').textContent).not.toContain('INSTANT_DONE');
+  expect($('PlanDetails').hidden).toBe(false);
+  $('Tasks').querySelector<HTMLButtonElement>('[data-action="accept-result"]')!.click(); await settle();
+  expect(api.instantControl).toHaveBeenLastCalledWith({ runId: view.runId, action: 'accept-result', dispatchId: 'run:t1' });
+});
+
+it.each(['blocked', 'completed'] as const)('shows accepted work in the chat if a %s run has no final synthesis', async status => {
+  const viewWithResults: InstantView = { ...view, primeReviewed: true, status, primeReviewState: 'unavailable', tasks: [
+    { ...task, status: 'passed', dispatchId: 'run:t1', report: 'RESULT: INSTANT_DONE run:t1\nCHANGES: Answer A\nVALIDATION: count is 4\nBLOCKERS: none' },
+    ...(status === 'blocked' ? [{ ...task, id: 't2', status: 'blocked' as const, note: 'Missing permission' }] : [])
+  ] };
+  const { inline } = await setup({ existing: viewWithResults });
+  const rows = inline.records(scope.sessionId).map(item => item.row.textContent).join('\n');
+  expect(rows).toContain('Accepted worker answer');
+  expect(rows).toContain('Answer A');
+  expect(rows).toContain('Checked: count is 4');
+  expect(rows).not.toContain('INSTANT_DONE');
+  if (status === 'blocked') expect(rows).toContain('Missing permission');
+});
+
+it('does not hide an accepted worker answer during separate Prime synthesis', async () => {
+  const pending: InstantView = { ...view, status: 'completed', primeReviewState: 'submitted', tasks: [
+    { ...task, status: 'passed', dispatchId: 'run:t1', report: 'RESULT: INSTANT_DONE run:t1\nCHANGES: Interim visible answer\nVALIDATION: confirmed locally\nBLOCKERS: none' }
+  ] };
+  const { inline, api, changed } = await setup({ existing: pending });
+  expect(inline.records(scope.sessionId).at(-1)?.row.textContent).toContain('Accepted worker answer');
+  expect(inline.records(scope.sessionId).at(-1)?.row.textContent).toContain('Interim visible answer');
+  const complete: InstantView = { ...pending, primeReviewState: 'complete', primeSummary: 'The final Prime answer.' };
+  api.instantStatus.mockResolvedValueOnce(await ok(complete));
+  api.instantHistory.mockResolvedValueOnce(await ok([complete]));
+  changed(scope.sessionId); await settle();
+  const rows = inline.records(scope.sessionId).map(item=>item.row.textContent).join(' ');
+  expect(rows).toContain('The final Prime answer.');
+  expect(rows).not.toContain('Interim visible answer');
+});
+
+it.each(['prime', 'worker'] as const)('formats a %s answer with spacing and a safe comparison table', async source => {
+  const answer = 'Try the Vienna Game.\n\n## Why it fits\n- Easy development\n- Clear plans\n\n| Side | Opening |\n| --- | --- |\n| White | Vienna |\n\n<img src=x onerror=alert()> literal text';
+  const base: InstantView = { ...view, status: 'completed', primeReviewState: 'unavailable', tasks: [
+    { ...task, status: 'passed', dispatchId: 'run:t1',
+      report: 'RESULT: INSTANT_DONE run:t1\nCHANGES: ANSWER_JSON ' + JSON.stringify(answer) + '\nVALIDATION: opening checked\nBLOCKERS: none' }
+  ] };
+  const { inline } = await setup({ existing: source === 'prime' ? { ...base, primeSummary: answer } : base });
+  const result = inline.records(scope.sessionId).at(-1)?.row;
+  expect(result?.querySelector('h4')?.textContent).toBe('Why it fits');
+  expect(result?.querySelectorAll('li')).toHaveLength(2);
+  expect(result?.querySelector('th')?.textContent).toBe('Side');
+  expect(result?.querySelector('tbody td')?.textContent).toBe('White');
+  expect(result?.querySelector('img')).toBeNull();
+  expect(result?.textContent).toContain('<img src=x');
+  expect(result?.textContent).not.toContain('ANSWER_JSON');
+});
+
+it('recovers a fast completion delivered before its New Chat Start receipt without reading any other chat', async () => {
+  const { api, inline, changed, submit } = await setup({ fresh: true });
+  submit(); await settle();
+  let resolve!: (value: Awaited<ReturnType<typeof api.instantStart>>) => void;
+  api.instantStart.mockImplementationOnce(() => new Promise(done => { resolve = done; }));
+  $('Start').click();
+  changed('other'); changed(scope.sessionId); await settle();
+  expect(api.instantStatus).not.toHaveBeenCalled();
+  const finished = { ...view, status: 'completed' as const, primeReviewState: 'complete' as const, primeSummary: 'Fast answer' };
+  api.instantHistory.mockResolvedValueOnce(await ok([finished]));
+  api.instantStatus.mockResolvedValueOnce(await ok(finished));
+  resolve(await ok(view)); await settle();
+  expect(api.instantStatus).toHaveBeenCalledExactlyOnceWith(scope.sessionId);
+  expect(inline.records(scope.sessionId).at(-1)?.row.textContent).toContain('Fast answer');
 });

@@ -2119,7 +2119,7 @@ it('revokes a claimed send via IPC, fences pre-send authorization and records a 
   expect((await post('/input/ack', { id: row.id, owner: 'page', conversationId, messageId: 'native-late' })).body.ok).toBe(true);
   expect((await input.listInputs())[0]).toMatchObject({ state: 'cancelled', historyRecorded: true, messageId: 'native-late' });
 });
-it('requires a strict picker in the /instant planner HTTP claim before presenting the IPC proposal', async () => {
+it.each(['legacy', 'direct', 'invalid', 'clarification'] as const)('uses the strict planner bridge and handles %s replies end to end', async format => {
   const catalog = await import('../src/main/chat-models.js');
   const defaults = defaultConfig();
   const idea = 'Locate the license file without modifying it.';
@@ -2144,9 +2144,24 @@ it('requires a strict picker in the /instant planner HTTP claim before presentin
     });
     expect((await post('/input/claim', { ...exact, authorize: true })).body.ok).toBe(true);
     expect((await post('/input/ack', exact)).body.ok).toBe(true);
-    const response = JSON.stringify({ action: 'continue', reply: JSON.stringify({ tasks }) });
+    const response = JSON.stringify(format === 'legacy' ? { action: 'continue', reply: JSON.stringify({ tasks }) } :
+      format === 'direct' ? { tasks } :
+        format === 'clarification' ? { question: 'Which license file?' } : { tasks: [{ id: 'secret-id-a', task: 'sensitive-transcript-marker', 'private-key-marker': 'secret-value', dependsOn: [] }] });
     expect((await post('/input/answer', { ...exact, response })).body.ok).toBe(true);
-    expect(await answer).toMatchObject({ ok: true, data: { tasks, workerModel: 'gpt-6' } });
+    if (format === 'invalid') {
+      expect(await answer).toMatchObject({ ok: false, error: expect.stringContaining('invalid tasks') });
+      const entry = logger.getLog().findLast(row => row.message.startsWith('instant: planner reply rejected '));
+      expect(entry?.message).toContain('"failure":"shape"');
+      expect(entry?.message).toContain('tasks.[].verify');
+      expect(entry?.message).not.toMatch(/sensitive-transcript-marker|private-key-marker|secret-id-a|secret-value|Locate the license/);
+    } else if (format === 'clarification') {
+      const reply = await answer;
+      expect(reply).toMatchObject({ ok: true, data: { kind: 'clarification', text: 'Which license file?' } });
+      expect(reply.data).not.toHaveProperty('planId');
+      expect(await input.pendingBrowserInputs()).toHaveLength(0);
+    } else {
+      expect(await answer).toMatchObject({ ok: true, data: { tasks, workerModel: 'gpt-6' } });
+    }
     expect((await handlers.get('instant:status')!(null, session.id)).data).toBeNull();
   } finally {
     catalog.resetChatModelsForTests();

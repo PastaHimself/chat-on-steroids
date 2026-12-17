@@ -1,3 +1,4 @@
+import type { InstantComposerReply, InstantDraftView } from '../src/main/instant-controller.js';
 /**
  * /instant at the planner → queue → worker broker boundary. An isolated app store
  * and fake browser stand in for the desktop and provider. No network or browser.
@@ -5,6 +6,11 @@
 import { onTestFinished, expect, it, vi } from 'vitest';
 import { makeTempDir, removeTempDir } from './helpers.js';
 import type { InstantTask } from '../src/shared/instant-plan.js';
+
+function requirePlan(reply: InstantComposerReply): InstantDraftView {
+  if (!('planId' in reply)) throw new Error('Expected a task plan');
+  return reply;
+}
 
 const { ask, openChat } = vi.hoisted(() => ({ ask: vi.fn(), openChat: vi.fn() }));
 vi.mock('../src/main/instant-opening.js', () => ({ openInstantChat: openChat }));
@@ -73,7 +79,15 @@ async function setup(previous?: string) {
   expect(models.observeChatModels({ nonce: models.pendingChatModelRequest()?.nonce,
     models: [{ id: 'gpt-6', label: 'GPT-6', efforts: ['none', 'high'] }]
   })).toBe(true);
-  ask.mockReset().mockResolvedValue(JSON.stringify({ action: 'continue', reply: JSON.stringify({ tasks }) }));
+  ask.mockReset().mockImplementation(async (prompt: string) => {
+    if (prompt.startsWith('You are the Instant Prime. Review this one worker report')) {
+      return JSON.stringify({ decision: 'accept', reason: 'Report addresses the requested check.' });
+    }
+    if (prompt.startsWith('You are the Instant prime reviewing the finished task plan')) {
+      return JSON.stringify({ summary: 'The license comparison is ready.' });
+    }
+    return JSON.stringify({ action: 'continue', reply: JSON.stringify({ tasks }) });
+  });
   openChat.mockReset().mockImplementation(async (opening, current) => {
     if (!current()) throw new Error('The approved Instant plan changed.');
     const conversationId = 'c-new-' + opening.planId;
@@ -84,7 +98,7 @@ async function setup(previous?: string) {
 
   async function draft(concurrency: number, conversationId = 'c-prime') {
     const { id: sessionId } = await sessions.createSession({ conversationId });
-    const plan = await run.draft({ idea, concurrency, sessionId, projectId: null });
+    const plan = requirePlan(await run.draft({ idea, concurrency, sessionId, projectId: null }));
     return { plan, sessionId };
   }
   // Simulate ordinary broker events directly. Send authorization is exercised separately below.
@@ -109,7 +123,7 @@ async function setup(previous?: string) {
 
 it('uses the blank composer to open exactly one new chat only after approval', async () => {
   const { run, sessions, broker, durable } = await setup();
-  const plan = await run.draft({ idea, concurrency: 1, sessionId: null, projectId: null });
+  const plan = requirePlan(await run.draft({ idea, concurrency: 1, sessionId: null, projectId: null }));
   expect(plan.tasks).toEqual(tasks);
   expect(ask).toHaveBeenCalledOnce();
   expect(openChat).not.toHaveBeenCalled();
@@ -129,7 +143,7 @@ it('uses the blank composer to open exactly one new chat only after approval', a
 it('refuses a New Chat scope change and never lets Start supply the project or profile', async () => {
   const { run, sessions, broker, config } = await setup();
   const projectId = crypto.randomUUID();
-  const plan = await run.draft({ idea, concurrency: 1, sessionId: null, projectId });
+  const plan = requirePlan(await run.draft({ idea, concurrency: 1, sessionId: null, projectId }));
   const request = { planId: plan.planId, concurrency: 1 };
   await expect(run.start({ ...request, projectId, profileId: 'other' } as never)).rejects.toThrow();
   openChat.mockImplementationOnce(async () => {
@@ -153,7 +167,7 @@ it('refuses a New Chat scope change and never lets Start supply the project or p
 it('keeps the approved project pinned after Start and pauses if the new chat moves before dispatch', async () => {
   const { run, sessions, broker } = await setup();
   const projectId = crypto.randomUUID();
-  const { planId } = await run.draft({ idea, concurrency: 1, sessionId: null, projectId });
+  const { planId } = requirePlan(await run.draft({ idea, concurrency: 1, sessionId: null, projectId }));
   const started = await run.start({ planId, concurrency: 1 });
   expect(started).toMatchObject({ projectId, status: 'running' });
   await sessions.moveSessionProject(started.sessionId, null);
@@ -176,7 +190,7 @@ it('discards a blank plan if the profile changes during planning', async () => {
 it('rejects blocked, worker, helper and non-unique chats as opening receipts', async () => {
   const { run, sessions, broker } = await setup();
   const { setChatBlocked } = await import('../src/main/session/blocked-chats.js');
-  const { planId } = await run.draft({ idea, concurrency: 1, sessionId: null, projectId: null });
+  const { planId } = requirePlan(await run.draft({ idea, concurrency: 1, sessionId: null, projectId: null }));
   for (const kind of ['blocked', 'worker', 'helper', 'duplicate'] as const) {
     const conversationId = kind + '-chat';
     const origin = kind === 'worker' || kind === 'helper'
@@ -200,9 +214,9 @@ it('does not retarget a chat-bound draft, replace an active run, or approve an e
   const request = { planId: plan.planId, concurrency: 1 };
   await expect(run.start({ ...request, bind: { sessionId: other.id, conversationId: 'other-chat' } } as never)).rejects.toThrow();
   expect((await run.start(request)).sessionId).toBe(sessionId);
-  const next = await run.draft({ idea, concurrency: 1, sessionId, projectId: null });
+  const next = requirePlan(await run.draft({ idea, concurrency: 1, sessionId, projectId: null }));
   await expect(run.start({ planId: next.planId, concurrency: 1 })).rejects.toThrow(/existing Instant run/i);
-  const blank = await run.draft({ idea, concurrency: 1, sessionId: null, projectId: null });
+  const blank = requirePlan(await run.draft({ idea, concurrency: 1, sessionId: null, projectId: null }));
   vi.setSystemTime(Date.now() + 30 * 60_000 + 1);
   await expect(run.start({ planId: blank.planId, concurrency: 1 })).rejects.toThrow(/expired/i);
   expect(openChat).not.toHaveBeenCalled();
@@ -247,27 +261,45 @@ it('fans out only after approval, then sends one follow-up when both exact worke
   const comparison = join(tasks[2].task);
   expect(broker.instantReaderRestricted(comparison.conversationId)).toBe(false);
   finish(comparison, `${runId}:compare`, 'README.md: Apache-2.0; package.json: MIT. They differ.');
-  await eventually(async () => expect(await statuses()).toEqual(['passed', 'passed', 'review']));
+  await eventually(async () => expect((await run.status(sessionId))?.tasks[2]).toMatchObject({ status: 'review', reviewState: 'manual' }));
   await expect(run.control({ runId, action: 'accept-result', dispatchId: `${runId}:readme` })).rejects.toThrow();
   expect((await run.control({ runId, action: 'accept-result', dispatchId: `${runId}:compare` })).status).toBe('completed');
   expect(broker.pendingWorkerSpawns()).toEqual([]);
   expect(broker.pendingWorkerRevivals()).toEqual([]);
 });
 
-it.each([
-  ['an assignment mismatch', 'pkg', '{"license":"MIT"}'],
-  ['an empty object', 'readme', '{}'],
-  ['a refusal', 'readme', '{"error":"Cannot read README.md"}']
-])('with one worker, %s cannot release another task', async (_label, id, result) => {
-  const { run, broker, draft, join, finish } = await setup();
+it('blocks mismatched evidence without releasing dependents; an independent task can still run', async () => {
+  const { run, broker, draft, join, finish, startInstantRuntime } = await setup();
   const { plan, sessionId } = await draft(1);
   const { runId } = await run.start({ planId: plan.planId, concurrency: 1 });
-  await run.tick();
-  expect(broker.pendingWorkerSpawns()).toHaveLength(1);
-  finish(join(tasks[0].task), `${runId}:${id}`, result);
-  await run.tick();
-  expect((await run.status(sessionId))?.status).toBe('blocked');
-  await run.tick();
+  startInstantRuntime();
+  await eventually(() => expect(broker.pendingWorkerSpawns()).toHaveLength(1));
+  finish(join(tasks[0].task), `${runId}:pkg`, '{"license":"MIT"}');
+  await eventually(async () => expect((await run.status(sessionId))?.tasks[0]?.status).toBe('blocked'));
+  await eventually(() => expect(broker.pendingWorkerSpawns()[0]?.task).toContain(tasks[1].task));
+  finish(join(tasks[1].task), `${runId}:pkg`, '{"license":"MIT"}');
+  await eventually(async () => expect((await run.status(sessionId))?.status).toBe('blocked'));
+  expect(ask.mock.calls.filter(([text]) => text.startsWith('You are the Instant Prime. Review this one worker report'))).toHaveLength(1);
+  expect(broker.pendingWorkerSpawns()).toEqual([]);
+});
+
+it('gets exactly two bounded, read-only corrections for the same task and then blocks it', async () => {
+  const { run, broker, draft, join, finish, startInstantRuntime } = await setup();
+  ask.mockResolvedValueOnce(JSON.stringify({ tasks: [tasks[0]] }));
+  const { plan, sessionId } = await draft(1);
+  const { runId } = await run.start({ planId: plan.planId, concurrency: 1 });
+  startInstantRuntime();
+  for (const [index, marker] of [`${runId}:readme`, `${runId}_r1:readme`, `${runId}_r2:readme`].entries()) {
+    await eventually(() => expect(broker.pendingWorkerSpawns().map(entry => entry.task)).toEqual([expect.stringContaining(marker)]));
+    const worker = join(marker);
+    expect(broker.instantReaderRestricted(worker.conversationId)).toBe(true);
+    finish(worker, marker, '{}');
+    if (index < 2) await eventually(async () =>
+      expect((await run.status(sessionId))?.tasks[0]?.attempt).toBe(index + 1));
+  }
+  await eventually(async () => expect(await run.status(sessionId)).toMatchObject({
+    status: 'blocked', tasks: [{ status: 'blocked', attempt: 2 }]
+  }));
   expect(broker.pendingWorkerSpawns()).toEqual([]);
   expect(broker.pendingWorkerRevivals()).toEqual([]);
 });
@@ -320,11 +352,12 @@ it('does not attribute a report to the same worker number in another chat', asyn
   const workerB = join(`${second.runId}:readme`);
   finish(workerB, `${first.runId}:readme`, '{"license":"MIT"}');
   await run.tick();
-  expect((await run.status(b.sessionId))?.status).toBe('blocked');
+  expect((await run.status(b.sessionId))?.tasks[0]?.status).toBe('blocked');
   expect((await run.status(a.sessionId))?.tasks[0]?.status).toBe('running');
   finish(workerA, `${first.runId}:readme`, '{"license":"BSD"}');
   await run.tick();
-  expect(broker.pendingWorkerSpawns().map(entry => entry.primeConversationId)).toEqual(['source-a']);
+  expect(broker.pendingWorkerSpawns().some(entry => entry.primeConversationId === 'source-b' && entry.task.includes(tasks[2].task))).toBe(false);
+  expect((await run.status(a.sessionId))?.tasks[0]?.status).not.toBe('blocked');
 });
 
 it('uses the saved Instant maximum for planning and still applies stricter chat limits', async () => {
@@ -366,6 +399,7 @@ it('limits Instant workers across chats after approval, without evicting workers
   expect((await run.status(a.sessionId))?.tasks.map(task => task.status)).toEqual(['running', 'pending', 'pending']);
   finish(worker, `${first.runId}:readme`, '{"license":"MIT"}');
   await run.control({ runId: first.runId, action: 'pause' });
+  run.capacityReleased();
   await run.tick();
   expect(broker.pendingWorkerSpawns().map(entry => entry.primeConversationId)).toEqual(['limit-b']);
 });
@@ -391,22 +425,24 @@ it('waits for a global worker slot and retries on broker release without a manua
   expect((await run.status(sessionId))?.tasks[0]?.status).toBe('running');
 });
 
-it('rechecks ordinary chat capacity even if no broker event announces its release', async () => {
+it('rechecks ordinary chat capacity on a completion event without repeated polling', async () => {
   vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
-  const { config, run, broker, draft } = await setup();
-  const { setWorkingChatsSource } = await import('../src/main/chats-at-once.js');
+  const { config, run, broker, draft, startInstantRuntime } = await setup();
+  const { noteChatCapacityReleased, setWorkingChatsSource } = await import('../src/main/chats-at-once.js');
   const current = config.getConfig();
   await config.saveConfig({ ...current, multiAgent: { ...current.multiAgent, chatsAtOnce: 1 } });
   const active = new Set(['other-chat']);
   setWorkingChatsSource(() => active);
   const { plan, sessionId } = await draft(1);
   await run.start({ planId: plan.planId, concurrency: 1 });
+  startInstantRuntime();
   await run.tick();
   expect((await run.status(sessionId))?.tasks[0]?.status).toBe('pending');
-  active.clear(); // The normal chat finished, without an agent event or an explicit tick.
-  await vi.advanceTimersByTimeAsync(29_999);
+  await vi.advanceTimersByTimeAsync(0);
+  active.clear();
+  await vi.advanceTimersByTimeAsync(300_000);
   expect(broker.pendingWorkerSpawns()).toEqual([]);
-  await vi.advanceTimersByTimeAsync(1);
+  noteChatCapacityReleased();
   await eventually(() => expect(broker.pendingWorkerSpawns()).toHaveLength(1));
   expect(broker.pendingWorkerSpawns()[0]?.primeConversationId).toBe('c-prime');
 });
@@ -522,13 +558,15 @@ it.each(['profile change', 'model loss'] as const)('checks again after a %s duri
 });
 
 it('allows a previously admitted worker to finish during pause but queues nothing more until resume', async () => {
-  const { run, identity, runId, broker, join, finish } = await pendingAssignment();
-  await run.control({ runId, action: 'pause' });
+  const { run, identity, runId, broker, join, finish, startInstantRuntime } = await pendingAssignment();
   expect(await run.canAuthorize(...identity, 'send')).toBe(true);
+  await run.control({ runId, action: 'pause' });
+  expect(await run.canAuthorize(...identity, 'send')).toBe(false);
+  startInstantRuntime();
   finish(join(tasks[0].task), identity[0], '{"license":"BSD"}');
   await run.tick();
   expect(broker.pendingWorkerSpawns()).toEqual([]);
   await run.control({ runId, action: 'resume' });
   await run.tick();
-  expect(broker.pendingWorkerSpawns().map(entry => entry.task)).toEqual([expect.stringContaining(tasks[1].task)]);
+  await eventually(() => expect(broker.pendingWorkerSpawns().map(entry => entry.task)).toEqual([expect.stringContaining(tasks[1].task)]));
 });

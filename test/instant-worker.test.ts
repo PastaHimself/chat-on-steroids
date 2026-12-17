@@ -89,7 +89,13 @@ it('captures only its own allocation and never uses an inherited effort, repeate
   const message = () => broker.sendMessage({ conversationId: job.conversationId }, ref.workerId, 'Change plans.');
   expect(message).toThrow('one-shot');
   expect(broker.bindConversation(ref.workerId, 'test-worker', ref.runId)).toBe(true);
-  broker.finishAgent({ conversationId: 'test-worker' }, 'RESULT: INSTANT_DONE approved:check\nCHANGES: Read it\nVALIDATION: heading\nBLOCKERS: none');
+  expect(open.mock.calls[0]?.[0]?.[0]?.task).toContain('final assistant message');
+  const report = 'RESULT: INSTANT_DONE approved:check\nCHANGES: Read it\nVALIDATION: heading\nBLOCKERS: none';
+  expect(broker.stageWorkerConversationFinish('unrelated-worker', report)).toBeNull();
+  const staged = broker.stageWorkerConversationFinish('test-worker', report);
+  expect(staged).not.toBeNull();
+  expect(await broker.persistCriticalSwarmNow()).toBe(true);
+  staged!.commit();
   expect(message).toThrow('one-shot');
   expect(instantWorkerOutcome(job, ref).status).toBe('done');
   expect(open).toHaveBeenCalledTimes(1);
@@ -162,4 +168,46 @@ it('cancels the exact worker and persists revocation, never another run with the
   expect(save).toHaveBeenCalled();
   expect(broker.pendingWorkerSpawns()).toEqual([]);
   expect(cancelWorkerCommands).toHaveBeenCalledWith(expect.any(String), ref.workerId, ref.runId);
+});
+
+it('gives a fresh correction attempt read-only broker authority, even for a plain-text task', async () => {
+  job.task = { ...job.task, task: 'A'.repeat(1200), verify: 'B'.repeat(500) };
+  const priorRef = await dispatch();
+  expect(broker.bindConversation(priorRef.workerId, 'initial-worker', priorRef.runId)).toBe(true);
+  const priorReport = 'RESULT: INSTANT_DONE approved:check\nCHANGES: ' + String.fromCharCode(34).repeat(1300) + '\nVALIDATION: heading\nBLOCKERS: none';
+  broker.finishAgent({ conversationId: 'initial-worker' }, priorReport);
+  job = { ...job, assignmentId: 'approved_r1:check', correction: {
+    attempt: 1, feedback: 'What did you see? ' + String.fromCharCode(34).repeat(500), priorReport, priorRef
+  } };
+  await expect(dispatchInstantWorker({ ...job, correction: { ...job.correction!, priorReport: 'Fabricated.' } }, () => true))
+    .rejects.toThrow('previous confirmed worker report');
+  const retry = await dispatch();
+  expect(retry).not.toEqual(priorRef);
+  expect(open.mock.calls.at(-1)?.[0]?.[0]?.task).toContain('Do not repeat execution');
+  expect(open.mock.calls.at(-1)?.[0]?.[0]?.task.length).toBeLessThanOrEqual(broker.MAX_AGENT_TASK_CHARS);
+  expect(broker.bindConversation(retry.workerId, 'correction-worker', retry.runId)).toBe(true);
+  expect(broker.instantReaderRestricted('correction-worker')).toBe(true);
+  expect(broker.instantReaderRestricted('initial-worker')).toBe(false);
+  expect(instantWorkerOutcome(job, priorRef).status).toBe('blocked');
+  expect(instantWorkerOutcome(job, retry).status).toBe('running');
+});
+
+it.each(['INSTANT_BLOCKED', 'INSTANT_DONE'] as const)('retains the actual blocker or refuses an overlong %s browser report without inventing success', async marker => {
+  const ref = await dispatch();
+  expect(broker.bindConversation(ref.workerId, 'oversize-worker', ref.runId)).toBe(true);
+  const report = [
+    'RESULT: ' + marker + ' approved:check',
+    'CHANGES: ' + 'large source payload '.repeat(350),
+    'VALIDATION: only a static inspection ran.',
+    'BLOCKERS: ' + (marker === 'INSTANT_BLOCKED' ? 'Runtime check could not run.' : 'none')
+  ].join('\n');
+  const staged = broker.stageWorkerConversationFinish('oversize-worker', report);
+  expect(staged).not.toBeNull();
+  expect(await broker.persistCriticalSwarmNow()).toBe(true);
+  staged!.commit();
+  const result = instantWorkerOutcome(job, ref);
+  expect(result).toMatchObject({ status: 'blocked', result: expect.stringContaining(
+    marker === 'INSTANT_BLOCKED' ? 'Runtime check could not run.' : 'exceeded the handoff limit'
+  ) });
+  expect(result).not.toMatchObject({ result: expect.stringContaining('large source payload') });
 });

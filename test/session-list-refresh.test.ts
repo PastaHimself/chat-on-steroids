@@ -1317,9 +1317,14 @@ it('opens Instant from Normal on a blank composer without sending or clearing ei
   const ok = (data: unknown) => Promise.resolve({ ok: true as const, data });
   const sendInput = vi.fn(() => ok(null)), instantPlan = vi.fn(() => ok({
     planId: 'plan-id', workerModel: 'Instant', tasks: [{ id: 't1', task: 'Check the title', verify: 'Cite it', dependsOn: [] }]
-  })), instantStatus = vi.fn(() => ok(null));
+  })), instantStatus = vi.fn((): Promise<{ok: true; data: unknown}> => ok(null));
+  const instantHistory = vi.fn(() => ok([]));
+  let notifyInstant: (id: string) => void = () => {};
+  const instantStart = vi.fn(() => ok({ sessionId: main.id, projectId: null, runId: 'approved', status: 'running',
+    notBefore: 0, primeReviewed: true, maxWorkers: 2, tasks: [{ id: 't1', task: 'Check the title', verify: 'Cite it', dependsOn: [], status: 'pending' }] }));
   const api = new Proxy({
-    sendInput, instantPlan, instantStatus,
+    sendInput, instantPlan, instantStatus, instantHistory, instantStart,
+    onInstantChange: (listener: (id: string) => void) => { notifyInstant = listener; return () => {}; },
     listSessions: () => ok({ sessions: [unsent, main], activeId: main.id, pressure: [], total: 2, nextCursor: null }),
     getSession: () => ok({ summary: main, events: [], total: 0 }),
     listInputs: () => ok([])
@@ -1340,7 +1345,8 @@ it('opens Instant from Normal on a blank composer without sending or clearing ei
   w.document.querySelector<HTMLElement>('#composerSettings > summary')!.click();
   $<HTMLButtonElement>('composerInstant').click();
   expect($('instantPanel').hidden).toBe(false);
-  expect($('instantPanel').closest('#composerDock')).not.toBeNull();
+  expect($('instantPanel').closest('#composerDock')).toBeNull();
+  expect($('instantPanel').closest('#timelineContent')).not.toBeNull();
   expect($('instantPanel').closest('dialog')).toBeNull();
   expect($('instantChatTarget')).toBeNull();
   expect($('composerModeLabel').textContent).toBe('Instant');
@@ -1369,5 +1375,22 @@ it('opens Instant from Normal on a blank composer without sending or clearing ei
     idea: 'Draft already in the main chat', sessionId: main.id, projectId: null, concurrency: 2
   }));
   expect($('instantSetupNote').hidden).toBe(true);
+  await vi.waitFor(() => {
+    expect($('instantStart').hidden).toBe(false);
+    expect($<HTMLButtonElement>('instantStart').disabled).toBe(false);
+  }, { timeout: 5000 });
+  $('instantStart').click();
+  await vi.waitFor(() => expect(instantStart).toHaveBeenCalledOnce());
+  await vi.waitFor(() => expect({ transcript: $('timeline').textContent, phase: $('instantStatus').textContent,
+    error: $('instantError').textContent }).toMatchObject({ transcript: expect.stringContaining('Check the title') }), { timeout: 5000 });
+  const finished = { sessionId: main.id, projectId: null, runId: 'approved', status: 'completed', notBefore: 0,
+    primeReviewed: true, maxWorkers: 2, tasks: [{ id: 't1', task: 'Check the title', verify: 'Cite it', dependsOn: [], status: 'passed' }],
+    primeReviewState: 'complete', primeSummary: '<img src=x> A verified answer.' };
+  instantStatus.mockImplementation(() => ok(finished));
+  instantHistory.mockImplementation(() => ok([finished]));
+  notifyInstant(main.id);
+  await vi.waitFor(() => expect(w.document.querySelector('#timeline [data-timeline-key="instant:approved:result"] .said .msg')?.textContent).toBe(finished.primeSummary));
+  expect(w.document.querySelector('#timeline .instant-local-message img')).toBeNull();
+  expect($('instantPanel').hidden).toBe(true);
   expect(sendInput).not.toHaveBeenCalled();
 });

@@ -249,6 +249,8 @@ export async function boot(events: SessionEvent[], selectExisting = true, paused
       onTaskProgress: (listener: (progress: any) => void) => { taskProgressListeners.add(listener); return () => taskProgressListeners.delete(listener); },
       draftGoalOpening: (text: string) => ok({ reply: `Start: ${text}`, model: 'fixture' }),
       onLogEntry: () => () => undefined,
+      instantHistory: () => ok([]),
+      onInstantChange: () => () => undefined,
       onSwarmChanged: () => () => undefined,
       onSessionChanged: (fn: any) => {
         sessionListener = fn;

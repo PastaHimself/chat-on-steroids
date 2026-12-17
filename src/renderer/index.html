@@ -1079,6 +1079,38 @@
                 <div class="seg" id="chatAgentFilter" hidden></div>
                 <div id="timeline"></div>
                 <div id="inputQueue" class="input-queue" aria-live="polite"></div>
+                <section id="instantPanel" class="ev ev-assistant_message instant-inline" aria-labelledby="instantTitle" hidden>
+      <header class="instant-header"><strong id="instantTitle"><i class="ico ph ph-lightning" aria-hidden="true"></i> <span>Instant Prime</span></strong><span id="instantStatus" role="status"></span></header>
+      <p id="instantDraft" hidden>Describe the task in the message box, then send it to create a plan.</p>
+      <p id="instantMessage" dir="auto" hidden></p>
+      <section id="instantNext" class="instant-next" aria-labelledby="instantNextTitle" hidden>
+        <strong id="instantNextTitle">Next scheduled message</strong>
+        <p id="instantNextText" dir="auto"></p>
+        <small id="instantNextTime"></small>
+      </section>
+      <details id="instantSchedule" hidden><summary>Schedule for later</summary>
+        <label class="instant-time" for="instantWhen"><span>Earliest start</span><input id="instantWhen" type="datetime-local" /></label>
+        <small class="schedule-note" id="instantZone"></small>
+      </details>
+      <p id="instantSetupNote" hidden>Approval opens this chat with one setup message now. The scheduled time applies to worker tasks.</p>
+      <p id="instantError" class="plugin-error" role="alert" hidden></p>
+      <div class="instant-actions">
+        <button id="instantRetry" type="button" class="btn" hidden>Retry</button>
+        <button id="instantBack" type="button" class="btn" hidden>Edit</button>
+        <button id="instantCancel" type="button" class="btn" hidden>Cancel</button>
+        <button id="instantPause" type="button" class="btn" hidden>Pause</button>
+        <button id="instantStart" type="button" class="btn btn-solid" hidden>Start</button>
+        <button id="instantNew" type="button" class="btn" hidden>New plan</button>
+      </div>
+      <details id="instantPlanDetails" hidden><summary>Task plan</summary>
+        <p id="instantReviewNote" hidden>Prime checks each worker report before the next task starts.</p>
+        <ol id="instantTasks" hidden></ol>
+      </details>
+      <section id="instantPrime" class="instant-prime" aria-labelledby="instantPrimeTitle" hidden>
+        <strong id="instantPrimeTitle">Prime answer</strong>
+        <p id="instantPrimeText" dir="auto"></p>
+      </section>
+    </section>
                 <p class="empty" id="timelineEmpty">
                   <svg class="ico welcome-mark" viewBox="0 0 24 24"><use href="#i-mark" /></svg><span>What would you like to build?</span>
                 </p>
@@ -1537,38 +1569,7 @@
 
               </div>
             </div>
-            <div class="composer-dock" id="composerDock"><div class="composer-dock-body"><div class="background-exec-status" id="backgroundExecStatus" role="status" hidden><i class="ico ph ph-terminal-window" aria-hidden="true"></i><span class="queue-label"></span><span class="background-exec-time"></span><svg class="disclosure-chevron background-exec-chevron" viewBox="0 0 16 16" aria-hidden="true" focusable="false" hidden><path d="M6 3.5 10.5 8 6 12.5"></path></svg><button class="background-exec-stop" type="button"><i class="ico ph ph-power" aria-hidden="true"></i><span></span></button></div><div class="sr-only" id="backgroundExecLiveStatus" role="status" aria-live="polite" hidden></div><div class="background-exec-list" id="backgroundExecList" role="list" hidden></div><section class="user-requests" id="userRequests" hidden></section><section class="agent-plan" id="agentPlan" aria-label="Agent task plan" hidden></section><div id="branchDraft" class="branch-draft" role="status" hidden></div><div id="editDraft" class="edit-draft" role="status" hidden></div><div id="recoveryStatus" role="status" hidden></div><div id="taskPlanPreview" aria-label="Plan stages" hidden></div><div id="finishQueue" aria-label="Queued tasks" hidden></div><div id="scheduleLine" class="schedule-line" role="status" hidden><i class="ico ph ph-clock" aria-hidden="true"></i><span id="scheduleLineText"></span><button class="dock-action" id="scheduleLinePause" type="button"></button><button class="dock-action" id="scheduleLineEdit" type="button"></button></div><section id="instantPanel" class="instant-inline" aria-labelledby="instantTitle" hidden>
-      <header class="instant-header"><strong id="instantTitle"><i class="ico ph ph-lightning" aria-hidden="true"></i> <span>Instant</span></strong><span id="instantStatus" role="status"></span></header>
-      <p id="instantDraft" hidden>Describe the task in the message box, then send it to create a plan.</p>
-      <p id="instantMessage" dir="auto" hidden></p>
-      <section id="instantNext" class="instant-next" aria-labelledby="instantNextTitle" hidden>
-        <strong id="instantNextTitle">Next scheduled message</strong>
-        <p id="instantNextText" dir="auto"></p>
-        <small id="instantNextTime"></small>
-      </section>
-      <details id="instantSchedule" hidden><summary>Schedule for later</summary>
-        <label class="instant-time" for="instantWhen"><span>Earliest start</span><input id="instantWhen" type="datetime-local" /></label>
-        <small class="schedule-note" id="instantZone"></small>
-      </details>
-      <p id="instantSetupNote" hidden>Approval opens this chat with one setup message now. The scheduled time applies to worker tasks.</p>
-      <p id="instantError" class="plugin-error" role="alert" hidden></p>
-      <div class="instant-actions">
-        <button id="instantRetry" type="button" class="btn" hidden>Retry</button>
-        <button id="instantBack" type="button" class="btn" hidden>Edit</button>
-        <button id="instantCancel" type="button" class="btn" hidden>Cancel</button>
-        <button id="instantPause" type="button" class="btn" hidden>Pause</button>
-        <button id="instantStart" type="button" class="btn btn-solid" hidden>Approve and start</button>
-        <button id="instantNew" type="button" class="btn" hidden>New plan</button>
-      </div>
-      <details id="instantPlanDetails" hidden><summary>Task plan</summary>
-        <p id="instantReviewNote" hidden>Check the report before accepting. Rejecting a result blocks this run.</p>
-        <ol id="instantTasks" hidden></ol>
-      </details>
-      <section id="instantPrime" class="instant-prime" aria-labelledby="instantPrimeTitle" hidden>
-        <strong id="instantPrimeTitle">Prime summary (advisory)</strong>
-        <p id="instantPrimeText" dir="auto"></p>
-      </section>
-    </section><div id="activeGoalRow" hidden></div><div class="tour-offer" id="tourOffer" role="status" hidden><span>New here? Take a 1-minute tour.</span><button class="btn btn-quiet" id="tourOfferYes" type="button">Show me</button><button class="btn btn-quiet" id="tourOfferNo" type="button">No thanks</button></div></div><div class="sr-only" id="goalActionLive" role="status" aria-live="polite"></div></div>
+            <div class="composer-dock" id="composerDock"><div class="composer-dock-body"><div class="background-exec-status" id="backgroundExecStatus" role="status" hidden><i class="ico ph ph-terminal-window" aria-hidden="true"></i><span class="queue-label"></span><span class="background-exec-time"></span><svg class="disclosure-chevron background-exec-chevron" viewBox="0 0 16 16" aria-hidden="true" focusable="false" hidden><path d="M6 3.5 10.5 8 6 12.5"></path></svg><button class="background-exec-stop" type="button"><i class="ico ph ph-power" aria-hidden="true"></i><span></span></button></div><div class="sr-only" id="backgroundExecLiveStatus" role="status" aria-live="polite" hidden></div><div class="background-exec-list" id="backgroundExecList" role="list" hidden></div><section class="user-requests" id="userRequests" hidden></section><section class="agent-plan" id="agentPlan" aria-label="Agent task plan" hidden></section><div id="branchDraft" class="branch-draft" role="status" hidden></div><div id="editDraft" class="edit-draft" role="status" hidden></div><div id="recoveryStatus" role="status" hidden></div><div id="taskPlanPreview" aria-label="Plan stages" hidden></div><div id="finishQueue" aria-label="Queued tasks" hidden></div><div id="scheduleLine" class="schedule-line" role="status" hidden><i class="ico ph ph-clock" aria-hidden="true"></i><span id="scheduleLineText"></span><button class="dock-action" id="scheduleLinePause" type="button"></button><button class="dock-action" id="scheduleLineEdit" type="button"></button></div><div id="activeGoalRow" hidden></div><div class="tour-offer" id="tourOffer" role="status" hidden><span>New here? Take a 1-minute tour.</span><button class="btn btn-quiet" id="tourOfferYes" type="button">Show me</button><button class="btn btn-quiet" id="tourOfferNo" type="button">No thanks</button></div></div><div class="sr-only" id="goalActionLive" role="status" aria-live="polite"></div></div>
             <form class="composer" id="composer">
               <div id="skillPicker" class="skill-autocomplete" aria-label="Skills" hidden></div>
               <div id="composerSelectedSkills" class="composer-selected-skills" aria-label="Selected skills" hidden></div>

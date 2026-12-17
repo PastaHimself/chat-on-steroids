@@ -1,10 +1,10 @@
 import { instantWorkerLimit } from '../shared/types.js';
-import { isWorkerConversation, onSwarmChange } from './agents.js';
+import { globalOccupiedWorkerSlots, isWorkerConversation, onSwarmChange } from './agents.js';
 import { getChatModels } from './chat-models.js';
 import { onChatsAtOnceChange } from './chats-at-once.js';
 import { getConfig } from './config.js';
 import { readDurable, writeDurableNow } from './durable.js';
-import { draftInstantPlan, summarizeInstantRun } from './goal.js';
+import { draftInstantPlan, summarizeInstantRun, reviewInstantTaskReport } from './goal.js';
 import { setInstantSendAuthority } from './instant-authority.js';
 import { openInstantChat } from './instant-opening.js';
 import { createInstantController, checkInstantTextResult } from './instant-controller.js';
@@ -23,6 +23,11 @@ let unsubscribe: (() => void) | null = null;
 let stopped = false;
 const shutdown = new AbortController();
 let reportedFailure = false;
+const changeListeners = new Set<(sessionId: string) => void>();
+export function onInstantChange(listener: (sessionId: string) => void): () => void {
+  changeListeners.add(listener);
+  return () => { changeListeners.delete(listener); };
+}
 
 function wake(at: number | null) {
   if (delay) clearTimeout(delay);
@@ -51,6 +56,8 @@ export const instantController = createInstantController({
   profileId: () => getConfig().tunnel.profileId ?? 'default',
   openChat: openInstantChat,
   draftPlan: (idea, concurrency, model) => draftInstantPlan(idea, concurrency, undefined, shutdown.signal, model),
+  reviewTask: (input, model, signal, profile) => reviewInstantTaskReport(input, model, AbortSignal.any([signal, shutdown.signal]), profile),
+  changed: sessionId => { for (const notify of changeListeners) { try { notify(sessionId); } catch { /* A closed view is not a storage failure. */ } } },
   reviewPrime: (tasks, model, signal, profile) => summarizeInstantRun(tasks, model, AbortSignal.any([signal, shutdown.signal]), profile),
   primeIdle: requestInstantPump,
   maxWorkers,
@@ -88,10 +95,23 @@ export function requestInstantPump() {
   });
 }
 
+/** Called for real capacity changes, never for a general queue/telemetry notification. */
+export function requestInstantCapacityPump() {
+  instantController.capacityReleased();
+  requestInstantPump();
+}
+
 export function startInstantRuntime() {
   if (stopped || unsubscribe) return;
-  const stopSwarm = onSwarmChange(requestInstantPump);
-  const stopCapacity = onChatsAtOnceChange(requestInstantPump);
+  let occupied = globalOccupiedWorkerSlots();
+  const stopSwarm = onSwarmChange(() => {
+    const next = globalOccupiedWorkerSlots();
+    const released = next < occupied;
+    occupied = next;
+    if (released) requestInstantCapacityPump();
+    else requestInstantPump(); // reconcile actual finishes without treating repark as a free slot
+  });
+  const stopCapacity = onChatsAtOnceChange(requestInstantCapacityPump);
   unsubscribe = () => { stopSwarm(); stopCapacity(); };
   setInstantSendAuthority(instantController.canAuthorize);
   requestInstantPump();
