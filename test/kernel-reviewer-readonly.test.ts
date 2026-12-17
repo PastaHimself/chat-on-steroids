@@ -10,6 +10,7 @@ import { z } from 'zod';
 const ran = vi.hoisted(() => ({ calls: [] as string[] }));
 vi.mock('../src/main/agents.js', async (original) => ({
   ...await original<typeof import('../src/main/agents.js')>(),
+  instantReaderRestricted: (conversationId: string | null | undefined) => conversationId === 'chat-instant',
   isReviewerConversation: (conversationId: string | null | undefined) => conversationId === 'chat-reviewer',
   offerMessagesForCaller: () => null, acknowledgeOffersForCaller: () => null, noteAgentAlive: () => null, releaseQuiescentRun: () => undefined
 }));
@@ -39,6 +40,11 @@ function tools() {
   }, async () => { ran.calls.push(name); return ok(`${name} ran`); });
   tool('apply_patch', false);
   tool('read_file', true);
+  tool('read', true);
+  tool('find', true);
+  tool('view_image', true);
+  tool('exec', false);
+  tool('write_stdin', false);
   tool('exec_command', false);
   tool('agents', false);
   tool('click', false);
@@ -78,6 +84,17 @@ it('never lets the reviewer start or message other workers (Haz on #1879)', asyn
   expect((await call('agents', 'chat-goal', { action: 'spawn' })).isError).not.toBe(true);
 });
 
+it('confines auto-checked Instant jobs to trusted Core reads and reporting, not commands or other workers', async () => {
+  const call = tools();
+  for (const name of ['read', 'find', 'view_image']) expect((await call(name, 'chat-instant')).isError).not.toBe(true);
+  for (const action of ['status', 'finish']) expect((await call('agents', 'chat-instant', { action })).isError).not.toBe(true);
+  for (const name of ['read_file', 'exec_command', 'exec', 'write_stdin', 'click', 'apply_patch']) {
+    expect((await call(name, 'chat-instant')).isError, name).toBe(true);
+  }
+  for (const action of ['spawn', 'message']) expect((await call('agents', 'chat-instant', { action })).isError).toBe(true);
+  expect(ran.calls).toEqual(['read', 'find', 'view_image', 'agents', 'agents']);
+});
+
 it('changes nothing for any other chat', async () => {
   const call = tools();
   expect((await call('apply_patch', 'chat-goal')).isError).not.toBe(true);
@@ -107,6 +124,7 @@ it('applies the same rule to plugin tools, by their own read-only mark', async (
   const refused = await call('delete_node', 'chat-reviewer');
   expect(refused.isError).toBe(true);
   expect(refused.content[0]!.text).toContain('TOOL_DISABLED: delete_node is not available to the Goal step reviewer');
+  expect((await call('list_nodes', 'chat-instant')).isError).toBe(true);
   expect((await call('list_nodes', 'chat-reviewer')).isError).not.toBe(true);
   expect((await call('delete_node', 'chat-goal')).isError).not.toBe(true);
   expect(pluginCalls).toEqual(['list_nodes', 'delete_node']);

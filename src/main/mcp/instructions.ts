@@ -26,7 +26,8 @@ export function serverInstructions(
   ctx: ToolContext,
   surface: SurfaceId = 'core',
   platform: NodeJS.Platform = process.platform,
-  skills = skillCatalogInstructions()
+  skills = skillCatalogInstructions(),
+  instantWorker = false
 ): string {
   if (surface === 'plugins') return 'External MCP tools enabled by the user in Chat On Steroids. Each tool retains its upstream schema and annotations. External servers run with their own operating-system or service permissions; CoS approved folders do not sandbox them. Use only for the user\'s requested task. A failed or disconnected call may already have taken effect: never automatically retry a mutation after an ambiguous failure. Disabled tools require the user to re-enable them in Settings. Core and Desktop are separate connectors.' + (canAddCodeMode(pluginManager.tools()) ? '\n\n' + CODE_MODE_INSTRUCTIONS : '');
   return surface === 'desktop' ? [...(getConfig().mcp.browserToolsEnabled === false ? [] : [browserInstructions()]), ...(platform === 'win32' || platform === 'darwin' ? [desktopInstructions(ctx, platform)] : [
@@ -37,7 +38,7 @@ export function serverInstructions(
     ] : []),
     `Files, patches and shell commands live in the separate "${surfaceDefinition('core').connectorName}" connector.`,
     CODE_MODE_INSTRUCTIONS, ...userInstructions()
-  ])].join('\n\n') : coreInstructions(ctx, platform, skills);
+  ])].join('\n\n') : coreInstructions(ctx, platform, skills, instantWorker);
 }
 
 function browserInstructions(): string {
@@ -54,11 +55,15 @@ function browserInstructions(): string {
 }
 
 /** Same complete source as MCP initialization, evaluated when a user send is prepared. */
-export async function currentCoreInstructions(library?: SkillLibrary): Promise<string> {
+export async function currentCoreInstructions(library?: SkillLibrary, instant?: { readOnly: boolean }): Promise<string> {
   const skills = library ?? await listSkillLibrary();
   const config = getConfig();
-  return serverInstructions(withManagedSkills({ roots: config.roots, caps: effectiveCapabilities(config),
-    readOnly: config.readOnly, privacyScreenshots: config.ui.privacyScreenshots }), 'core', process.platform, skillLibraryInstructions(skills));
+  const caps = effectiveCapabilities(config);
+  const readonly = config.readOnly || instant?.readOnly === true;
+  return serverInstructions(withManagedSkills({ roots: config.roots, caps: instant?.readOnly
+    ? { ...caps, create: false, edit: false, move: false, deleteFile: false, command: false }
+    : caps, readOnly: readonly, privacyScreenshots: config.ui.privacyScreenshots }), 'core', process.platform,
+    skillLibraryInstructions(skills), !!instant);
 }
 
 /**
@@ -78,10 +83,10 @@ function userInstructions(): string[] {
   return ['', "The user's own standing instructions for this connector:", text.slice(0, MAX_MCP_INSTRUCTIONS_CHARS)];
 }
 
-function coreInstructions(ctx: ToolContext, platform: NodeJS.Platform, skills: string): string {
+function coreInstructions(ctx: ToolContext, platform: NodeJS.Platform, skills: string, instantWorker: boolean): string {
   const config = getConfig();
-  const sessionTools = ctx.sessionTools ?? config.sessions.record;
-  const agentTools = ctx.agentTools ?? config.multiAgent.enabled;
+  const sessionTools = !instantWorker && (ctx.sessionTools ?? config.sessions.record);
+  const agentTools = !instantWorker && (ctx.agentTools ?? config.multiAgent.enabled);
   const caps = ctx.caps;
   const writable = !ctx.readOnly && (caps.create || caps.edit || caps.move || caps.deleteFile);
   const executable = !ctx.readOnly && caps.command;
@@ -170,7 +175,7 @@ function coreInstructions(ctx: ToolContext, platform: NodeJS.Platform, skills: s
     'Use action=message to steer a worker; batch messages when sending several. Reports arrive only with tool results; they do not restart an idle prime. Use status once to collect pending reports before finalizing; do not repeatedly poll. If a report has not arrived, state that review is pending; do not claim delegated verification is complete before reading its report. Check findings and changes before relying on them.',
     'Workers communicate with the prime, keep working while replies are pending, and use action=finish when done with RESULT / CHANGES / VALIDATION / BLOCKERS. A finished reusable worker sleeps and can be messaged again.'
   );
-  if (ctx.exposedFinishTool ?? config.ui.finishTool) lines.push(
+  if (!instantWorker && (ctx.exposedFinishTool ?? config.ui.finishTool)) lines.push(
     '',
     'Use session_finish only when the user prompt explicitly requests it, with any model. Follow that prompt’s finish timing after implementation; complete newly delivered work. It is not a plan/progress update or a way to collect queued tasks. Workers use agents action=finish instead.'
   );

@@ -52,6 +52,10 @@
   cancelInput:inputId=>{inputs=inputs.filter(e=>e.id!==inputId);notify();return ok(true);},
   sendInput:input=>{const entry={...input,sessionId:id,conversationId:'preview-chat',state:'queued',owner:null,createdAt:Date.now()};inputs.push(entry);notify();return ok(entry);},
   draftGoalOpening:text=>ok({reply:text,model:'sample'}),
+  markWhatsNewSeen:()=>ok(true),
+  instantStatus:()=>ok(null),
+  instantPlan:request=>{window.instantFixtureDraft=request;return ok({planId:'inline-fixture-plan',workerModel:'gpt-6-sol',
+    tasks:[{id:'one',task:'Check the layout.',verify:'Report what changed.',dependsOn:[]}]});},
   draftTaskPlan:()=>ok(['Inspect the current layout and behavior.','Implement the focused adjustment.','Verify keyboard and narrow layout.']),
   editQueuedInput:(inputId,text)=>{const entry=inputs.find(e=>e.id===inputId);if(entry)entry.text=text;notify();return ok(entry);},
   reorderQueuedInputs:(_id,order)=>{inputs.sort((a,b)=>order.indexOf(a.id)-order.indexOf(b.id));return ok(true);},
@@ -66,7 +70,7 @@
   if(String(prop).startsWith('on'))return fn=>{const set=listeners.get(prop)||new Set();listeners.set(prop,set);set.add(fn);return()=>set.delete(fn);};
   return ()=>{console.warn('Fixture method not provided: '+String(prop));return Promise.resolve({ok:false,error:'Not connected in this isolated UI preview: '+String(prop)});};
  }});
- window.composerFixture={controls,summary,events,notify,emit,scenario(name){
+ window.composerFixture={controls,summary,events,notify,emit,enableInstant(){config.readOnly=false;emit('onStateChanged',appState);},scenario(name){
   if(name==='complete'){
    if(controls.plan){
     controls.plan={...controls.plan,plan:controls.plan.plan.map(step=>({...step,status:'completed'}))};

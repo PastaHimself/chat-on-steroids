@@ -12550,6 +12550,7 @@
       type: 'redeem',
       id,
       client: RUN_ID,
+      ...(CLF_DOM.supportsStrictModelSelection === true ? { strictModelCapable: true } : {}),
       ...(fromUrl && OPENED_PROJECT_ENTRY ? { projectEntry: true } : {}),
       ...(openedConversation ? { conversationId: openedConversation } : {})
     };
@@ -12745,10 +12746,15 @@
     // An announcement that opened over the picker refuses the choice; closing it earns one more try.
     const chooseModel = () => {
       const attempt = ++modelAttempt;
-      return CLF_DOM.selectModelSettings(boot.model, boot.reasoningEffort, stillOnTarget, diagnostic => {
+      const report = diagnostic => {
         modelDiagnostic = { ...diagnostic, attempt };
         step('model-diagnostic', modelDiagnostic);
-      });
+      };
+      // Never upgrade an explicitly selected Instant worker to a reasoning lane.
+      return boot.exactModel === true
+        ? boot.type === 'worker' && !!boot.model && boot.reasoningEffort === 'none' &&
+          CLF_DOM.supportsStrictModelSelection === true && CLF_DOM.selectModelSettings(boot.model, 'none', stillOnTarget, report, undefined, true)
+        : CLF_DOM.selectModelSettings(boot.model, boot.reasoningEffort, stillOnTarget, report);
     };
     // Confirmed is what the picker proved; only that is ever reported as the chat's model.
     // A choice ChatGPT takes back as the picker closes (`changed` at `close`, #2085) earns the same one
@@ -12763,7 +12769,7 @@
     };
     const modelConfirmed = !!(boot.model || boot.reasoningEffort) && (await chooseModel() ||
       ((tookBack() || (await closeAnnouncements(stillOnTarget)).length > 0) && stillOnTarget() && await chooseModel()));
-    let mayGoOn = !(boot.model || boot.reasoningEffort) || modelConfirmed;
+    let mayGoOn = (boot.exactModel !== true && !(boot.model || boot.reasoningEffort)) || modelConfirmed;
     // A wake or a Compact & Resume goes out on ChatGPT's current model rather than not at all: a worker
     // that never wakes stops its whole run (#1952), and an abandoned resume stops its chat for good
     // (2026-11-01, Mac). A resume tries the model again in its new chat (publishBootstrapSelection).
@@ -12995,7 +13001,18 @@
     rememberUserSend();
     // The bootstrap's own receipt, which allows for the composer's Markdown escaping — see
     // matchesSubmittedBootstrap. Every other caller keeps the exact comparison.
-    const authorizeBootstrapSend = () => {
+    let modelChanged = false;
+    const authorizeBootstrapSend = async sendCurrent => {
+      if (boot.exactModel === true) {
+        const confirmed = async () => {
+          modelChanged = !await CLF_DOM.exactModelCurrent(boot.model, boot.reasoningEffort);
+          return !modelChanged && sendCurrent();
+        };
+        if (!await confirmed()) return false;
+        const permit = await ask({ type: 'command_step', id: boot.id, client: RUN_ID, step: 'sending', instantPermit: true });
+        if (permit?.instantAuthorized !== true || !sendCurrent() || !await confirmed()) return false;
+        if (Number.isFinite(permit.expiresAt)) commandExpiresAt = permit.expiresAt;
+      }
       if (attempt && boot.type === 'worker') attempt.phase = 'dispatching';
       return true;
     };
@@ -13023,7 +13040,7 @@
       acceptedBootstrap ||= { conversationId: route, epoch, messageId: message.id };
       return true;
     };
-    step('sending');
+    if (boot.exactModel !== true) step('sending');
     if (!(await sendSubmittedText(bootstrapReadyToSend, false, authorizeBootstrapSend,
                                   boot.type === 'resume' ? acceptResumeReceipt : null,
                                   matchesSubmittedBootstrap, boot.type === 'resume' ? 30_000 : null,
@@ -13042,6 +13059,9 @@
       // The draft is a separate matter: left in the box it read as a message the user still had
       // to send (#864). Clear only our own unchanged text; anything the user typed stays.
       await bootstrapDraft.clear();
+      if (modelChanged) return void (await fail(t(
+        'content_bootstrap_model_unavailable', 'The requested model or reasoning is unavailable or could not be confirmed in ChatGPT'
+      )));
       const notAccepted = t('content_bootstrap_send_not_accepted', 'ChatGPT did not accept the bootstrap send');
       // Refusals decided before the native Send click: nothing reached ChatGPT (#1086).
       if (revivalBecameBusy) sendRefusal = 'page-busy';
@@ -14311,6 +14331,7 @@
         return held(reason);
       }
       const reply = await ask({ type: 'desktop_input', id: message.id, conversationId: target, requiresAuthorization: true,
+        ...(CLF_DOM.supportsStrictModelSelection === true ? { strictModelCapable: true } : {}),
         ...(project ? { project: CLF_DOM.projectHomeId() } : {}) });
       const input = reply?.data?.input;
       // Texts the app put into this chat that never reached Send (#1922): exactly one of them in the composer
@@ -14419,16 +14440,29 @@
         if (trace.phase === 'enumerate-version') selectionCatalogStatus = 'incomplete';
         else if (trace.phase === 'open' && selectionCatalogStatus === 'passive') selectionCatalogStatus = 'picker_without_enumeration';
       };
-      if (!intoRunningTurn() && !(await (collectSelectionCatalog
-        ? CLF_DOM.selectModelSettings(input.model, input.reasoningEffort, onTarget, selectionDiagnostic, collectCatalog)
-        : CLF_DOM.selectModelSettings(input.model, input.reasoningEffort, onTarget)))) {
+      // A strict planner never falls back to another model. Keep a bounded, content-free
+      // stage so an unreadable picker can be diagnosed without opening someone’s chat.
+      let strictPickerStage = '';
+      const strictPickerDiagnostic = trace => {
+        if (trace?.outcome === 'failed' && ['passive', 'trigger', 'chat-surface', 'open', 'read', 'enumerate-version',
+          'resolve', 'select-version', 'select-effort', 'restore-version', 'restore-effort', 'close'].includes(trace.failedPhase)) {
+          strictPickerStage = trace.failedPhase;
+        }
+      };
+      const modelConfirmed = input.exactModel === true
+        ? !intoRunningTurn() && CLF_DOM.supportsStrictModelSelection === true &&
+          await CLF_DOM.selectModelSettings(input.model, input.reasoningEffort, onTarget, strictPickerDiagnostic, undefined, true)
+        : intoRunningTurn() || await (collectSelectionCatalog
+          ? CLF_DOM.selectModelSettings(input.model, input.reasoningEffort, onTarget, selectionDiagnostic, collectCatalog)
+          : CLF_DOM.selectModelSettings(input.model, input.reasoningEffort, onTarget));
+      if (!modelConfirmed) {
         // A limit shown meanwhile is the reason, even when its dialog was already closed.
         const limited = providerLimitation() || CLF_DOM.accessNoticeSince?.(choosing);
         const why = limited ? '' : CLF_DOM.modelSelectionFailure?.();
         return fail(limited || t(
           'content_delivery_model_unconfirmed',
           'Requested model or reasoning could not be confirmed'
-        ) + (why ? ` (${why})` : ''), limited ? undefined : 'model-unconfirmed');
+        ) + (why ? ` (${why})` : '') + (strictPickerStage ? ` [picker-stage=${strictPickerStage}]` : ''), limited ? undefined : 'model-unconfirmed');
       }
       // Native picker closure can precede re-enabling the same editor. Wait before
       // its one insertion; a disabled editing host is not a rejected helper prompt.
@@ -14525,8 +14559,14 @@
           error: 'Fresh-turn continue declined: no Send while ChatGPT works.', detail: 'no-send' }).catch(() => undefined);
         return false;
       }
+      let modelChanged = false;
+      const modelCurrent = async () => {
+        if (input.exactModel === true) modelChanged = !await CLF_DOM.exactModelCurrent(input.model, input.reasoningEffort);
+        return !modelChanged;
+      };
       const nativeSend = () => sendSubmittedText(sendingTarget, false, async sendCurrent => {
         // Preserve the outbox's revocable claim until the actual native Send is ready.
+        if (input.exactModel === true && (!await modelCurrent() || !sendCurrent())) return false;
         if (input.recovery && !await recoveryPageUnfinished(() => sendCurrent() && onTarget() && draft.current(), withdrawWhy)) return false;
         authorizing = true;
         authorization = ask({ type: 'desktop_input', id: input.id, owner: input.owner, conversationId: target, authorize: true,
@@ -14534,6 +14574,10 @@
             ? selectionCatalog ? { selectionCatalog } : { selectionCatalogStatus } : {}) });
         const authorized = await authorization;
         if (authorized?.data?.ok !== true) noteWithdraw('app-refused');
+        if (input.exactModel === true && !await modelCurrent()) {
+          noteWithdraw('model-unconfirmed');
+          return false;
+        }
         if (!sendCurrent() || authorized?.data?.ok !== true || !onTarget() || !draft.current()) { noteWithdraw(onTarget() ? 'lease-lost' : offTarget()); return false; }
         if (input.recovery && !await recoveryPageUnfinished(() => sendCurrent() && onTarget() && draft.current(), withdrawWhy)) return false;
         sendAttempted = true;
@@ -14567,7 +14611,10 @@
       since => sentRequestSince(since, forEpoch), intoTurn);
       // #744: one retry when the editor was replaced before anything asked to send it.
       if (!(await nativeSend()) &&
-          !(!authorizing && !sendAttempted && !receipt && !draft.current() && draftCurrent() && await nativeSend())) {
+          !(!modelChanged && !authorizing && !sendAttempted && !receipt && !draft.current() && draftCurrent() && await nativeSend())) {
+        if (modelChanged && !sendAttempted) return fail(t(
+          'content_delivery_model_unconfirmed', 'Requested model or reasoning could not be confirmed'
+        ), 'model-unconfirmed');
         // Send was clicked, but no row proved it. Say so instead of keeping the claim open: the
         // app retires it as an uncertain send, never a replay, and this document takes the next
         // input. The reason is a fixed code the app recognises (see failBrowserInput).

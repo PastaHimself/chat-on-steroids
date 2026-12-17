@@ -135,6 +135,9 @@ const entrySchema = inputArgs.extend({
   /** `rotation`: the app's automatic continue that starts a fresh turn in a long one (#1402). */
   purpose: z.enum(['user', 'decision', 'rotation']).optional(),
   lifetime: z.literal('temporary-planner').optional(),
+  /** Instant planning cannot fall back to a different effort when the picker changes. */
+  exactModel: z.literal(true).optional(),
+  instantOpening: z.literal(true).optional(),
   decisionSourceSessionId: z.string().min(8).max(64).optional(),
   response: z.string().max(16000).optional(),
   state: z.enum(['queued', 'browser', 'tool', 'sent', 'cancelled', 'failed', 'decision']),
@@ -355,7 +358,17 @@ export async function sessionInputPolicy(sessionId: string, observedActivity?: I
 }
 /** How late a page may report a deliberate tab close after the person closed it. */
 const CLOSE_REPORT_GRACE_MS = 5_000;
+const instantOpeningAuthorities = new Map<string, () => boolean>();
+/** A restart, expired Start or changed profile must not implicitly resend a prime opening. */
+export function ownInstantOpening(id: string, current: () => boolean): () => void {
+  if (instantOpeningAuthorities.has(id)) throw new Error('Already starting this Instant chat.');
+  instantOpeningAuthorities.set(id, current);
+  return () => { if (instantOpeningAuthorities.get(id) === current) instantOpeningAuthorities.delete(id); };
+}
+const instantOpeningCurrent = (row: Pick<InputEntry, 'id' | 'instantOpening'>) =>
+  !row.instantOpening || instantOpeningAuthorities.get(row.id)?.() === true;
 async function browserInputAllowed(entry: InputEntry): Promise<boolean> {
+  if (!instantOpeningCurrent(entry)) return false;
   if (entry.error?.startsWith('Local chat setup failed:')) return false;
   // Scheduled messages are always browser sends after the chat is idle. Refuse any
   // legacy or malformed row that still carries active-turn/tool custody.
@@ -999,6 +1012,7 @@ export function retryUnclaimedInput(id: string): Promise<InputEntry | null> {
 }
 type InputCommitOptions = {
   notify?: boolean;
+  instantOpening?: true;
   stillCurrent?: () => boolean | Promise<boolean>;
   onStale?: () => InputEntry[];
 };
@@ -1343,6 +1357,10 @@ export function withdrawUnsentRotation(id: string): Promise<'queued' | 'browser'
 export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwner'], options: InputCommitOptions = {}): Promise<InputEntry> {
   return serial(async () => {
     const input = inputArgs.parse(raw);
+    if (options.instantOpening && (input.sessionId !== null || !input.model || input.reasoningEffort !== 'none' ||
+        input.mode !== 'auto' || input.automation !== 'off' || input.branch || input.edit || input.delivery ||
+        input.stages?.length || input.images?.length || input.attachments?.length ||
+        !instantOpeningAuthorities.get(input.id)?.())) throw new Error('Instant Mode could not authorize this new chat.');
     const localId = input.sessionId ?? input.id;
     assertSessionNotRemoving(localId, 'enqueue input');
     const scheduled = input.scheduled !== undefined;
@@ -1360,6 +1378,7 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
     assertSessionNotRemoving(localId, 'enqueue input');
     const prior = current.find((entry) => entry.id === input.id);
     if (prior) {
+      if (!!prior.instantOpening !== !!options.instantOpening) throw new Error('Message id already belongs to different input');
       const comparablePrior = { ...prior, sessionId: prior.opening ? prior.requestedSessionId ?? null : prior.sessionId,
         mode: scheduled ? 'auto' as const : prior.requestedMode ?? prior.mode };
       if (scheduled) {
@@ -1426,7 +1445,7 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
     const transportIntent = scheduled ? 'browser' as const : toolDelivery ? 'tool' as const : input.attachments?.length ? 'browser' as const : input.mode === 'auto' && !finishOwner
       ? policy?.canInject ? 'tool' as const : !policy || policy.browserAllowed || policy.directTurn ? 'browser' as const : undefined : undefined;
     const directTurn = !scheduled && !toolDelivery && input.mode === 'auto' && !finishOwner && input.dueAt <= Date.now() ? policy?.directTurn : null;
-    const entry: InputEntry = { ...input, ...(queuedTurn ? { queuedTurn } : {}), ...(toolImages ? { toolImages } : {}), ...(directTurn ? { directTurn } : {}),
+    const entry: InputEntry = { ...input, ...(options.instantOpening ? { instantOpening: true, exactModel: true } : {}), ...(queuedTurn ? { queuedTurn } : {}), ...(toolImages ? { toolImages } : {}), ...(directTurn ? { directTurn } : {}),
       ...(injectionOwner ? { toolTurnId: injectionOwner.turnId } : {}), ...(transportIntent ? { transportIntent } : {}),
       ...(!scheduled && requestedMode !== input.mode ? { requestedMode } : {}), ...(finishOwner ? { finishOwner } : {}), state: 'queued', owner: null, createdAt: Date.now(), conversationId: null };
     if (input.projectId) {
@@ -1439,7 +1458,7 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
     }
     const authoredOrdinary = (input.authoredSource ?? 'text') === 'text' && input.mode !== 'finish' &&
       !finishOwner && !input.stages?.length;
-    if (getConfig().ui.autoSelectSkills === true && authoredOrdinary && invokedSkills(input.text).length === 0) {
+    if (!options.instantOpening && getConfig().ui.autoSelectSkills === true && authoredOrdinary && invokedSkills(input.text).length === 0) {
       const folder = input.sessionId ? await getSessionProject(input.sessionId)
         : input.projectId ? await projectWorkspace(input.projectId) : null;
       entry.autoSkills = await autoSelectManagedSkills(input.text, { projectPath: localProjectPath(folder) });
@@ -1824,7 +1843,7 @@ export function authorizeBrowserInput(id: string, owner: string, conversationId:
   return serial(async () => {
     const current = await load();
     const row = current.find(row => row.id === id && row.owner === owner && row.state === 'browser' && row.conversationId === conversationId);
-    if (!row || row.sendAuthorizedAt !== undefined || companionOf(current, row)) return false;
+    if (!row || row.sendAuthorizedAt !== undefined || companionOf(current, row) || !instantOpeningCurrent(row) || !decisionSendCurrent(row)) return false;
     if (row.scheduled && row.sessionId && hasPendingUserInput(current, row.sessionId)) {
       // Authored work can arrive after this scheduled row was claimed. The claim
       // has no Send authority yet, so release the same UUID and let user work go first.
@@ -1896,6 +1915,7 @@ export function authorizeBrowserInput(id: string, owner: string, conversationId:
       logInfo(`input ${row.id}: Send authorization revoked: the session moved during the write; input requeued`);
       return false;
     }
+    if (!instantOpeningCurrent(row) || !decisionSendCurrent(row)) return false;
     // Recorder work is serialized independently and can arrive during the durable
     // claim write. Keep the spent claim, but never publish stale Send permission.
     if (row.recovery && !await recoveryCurrent(row)) return false;
@@ -2832,11 +2852,12 @@ export async function ownSentResidue(conversationId: string, now = Date.now()): 
     .filter((row, index, all) => !row.messageId.startsWith('input:') && all.findIndex(other => other.messageId === row.messageId) === index);
 }
 
-export function claimBrowserInput(id: string, owner: string, conversationId: string | null, requiresAuthorization = false): Promise<InputEntry | null> {
+export function claimBrowserInput(id: string, owner: string, conversationId: string | null, requiresAuthorization = false, strictModelCapable = false): Promise<InputEntry | null> {
   return serial(async () => {
     const current = await load();
     const entry = current.find((row) => row.id === id);
     if (!entry || !preparable(entry) || (entry.state === 'browser' && !requiresAuthorization) || entry.dueAt > Date.now() || !owner) return null;
+    if (entry.exactModel && (!requiresAuthorization || !strictModelCapable)) return null;
     // An older browser that would Send immediately from claim cannot take this
     // automatic rotation: it must pass the separate durable Send fence.
     if (afterStopRotation(entry) && !requiresAuthorization) {
@@ -2860,7 +2881,7 @@ export function claimBrowserInput(id: string, owner: string, conversationId: str
       noteSlotWait(entry.id, refusal);
       if (refusal) return null;
     }
-    if (entry.purpose === 'decision' && !decisionWaiters.has(id)) return null;
+    if (entry.purpose === 'decision' && (!decisionWaiters.has(id) || !decisionSendCurrent(entry))) return null;
     if (entry.projectId) await projectWorkspace(entry.projectId);
     if (entry.sessionId) {
       if (current.some((row) => !sameDelivery(entry, row) && row.sessionId === entry.sessionId && ['browser', 'tool'].includes(row.state))) return null;
@@ -2918,13 +2939,14 @@ export function claimBrowserInput(id: string, owner: string, conversationId: str
     // Preparation may await project and prompt reads. Recheck scheduled and
     // after-Stop rotation custody immediately before the durable browser claim.
     if ((entry.scheduled || (entry.purpose === 'rotation' && entry.afterStop)) && !(await browserInputAllowed(entry))) return null;
+    if (!decisionSendCurrent(entry)) return null;
     await transition(current, current.map((row) => row === entry ? claimed : row === companion ? { ...row,
       state: 'browser', owner, conversationId, offeredAt: claimed.offeredAt, requiresAuthorization, completedTurnId: claimed.completedTurnId } : row),
       entry.state === 'queued' && entry.automation && conversationId && entry.purpose !== 'decision' ? [claimed] : [], 'before-send');
     if (!requiresAuthorization && completedTurnId && entry.sessionId && conversationId)
       await consumeGoalReplyForInputNow(conversationId, entry.sessionId, completedTurnId);
     logInfo(`input ${id}: browser claimed after ${Math.max(0, Date.now() - entry.createdAt)} ms`);
-    const withoutMention = await imageRequestWithoutMention(entry, session, companion);
+    const withoutMention = entry.instantOpening || await imageRequestWithoutMention(entry, session, companion);
     if (withoutMention) logInfo('input ' + id + ': asks for an image, so it goes out without the Core mention');
     if (afterStopRotation(entry) && !await afterStopCurrent(entry)) {
       unpublishedRotationSends.add(id);
@@ -3406,7 +3428,20 @@ export function failInputsForDeletedConversation(conversationId: string): Promis
 
 // The browser is an alternative decision transport, using this same exclusive outbox.
 // A timeout cancels authority; late answers cannot become messages in the source chat.
-const decisionWaiters = new Map<string, { resolve: (text: string) => void; reject: (reason: unknown) => void; publish?: (text: string) => void }>();
+const decisionWaiters = new Map<string, {
+  resolve: (text: string) => void; reject: (reason: unknown) => void; publish?: (text: string) => void;
+  canSend?: () => boolean;
+}>();
+
+function decisionSendCurrent(row: InputEntry): boolean {
+  if (row.purpose !== 'decision' || row.exactModel !== true) return true;
+  const waiter = decisionWaiters.get(row.id);
+  if (!waiter) return false;
+  try { if (waiter.canSend?.() !== false) return true; } catch { /* Missing live proof stops an exact send. */ }
+  waiter.reject(new Error('The active profile or Instant model changed before Send.'));
+  return false;
+}
+
 /** Presentation only, fenced by the same exact decision claim as its eventual answer. */
 export function publishBrowserDecision(id: string, owner: string, conversationId: string | null, text: string): Promise<boolean> {
   return serial(async () => {
@@ -3420,6 +3455,9 @@ export function publishBrowserDecision(id: string, owner: string, conversationId
 }
 export async function requestBrowserDecision(text: string, signal: AbortSignal, options: {
   lifetime?: 'temporary-planner';
+  exactModel?: true;
+  /** Optional live guard, checked for an exact decision at claim and Send. */
+  canSend?: () => boolean;
   sourceSessionId?: string; conversationId?: string | null; model?: string | null;
   reasoningEffort?: InputArgs['reasoningEffort'] | null;
   publish?: (text: string) => void;
@@ -3433,7 +3471,7 @@ export async function requestBrowserDecision(text: string, signal: AbortSignal, 
   let rejectAnswer!: (reason: unknown) => void;
   const answer = new Promise<string>((resolve, reject) => { resolveAnswer = resolve; rejectAnswer = reject; });
   void answer.catch(() => undefined);
-  decisionWaiters.set(id, { resolve: resolveAnswer, reject: rejectAnswer, publish: options.publish });
+  decisionWaiters.set(id, { resolve: resolveAnswer, reject: rejectAnswer, publish: options.publish, canSend: options.canSend });
   const cancel = () => {
     decisionWaiters.delete(id);
     rejectAnswer(new Error('goal_browser_cancelled'));
@@ -3460,12 +3498,15 @@ export async function requestBrowserDecision(text: string, signal: AbortSignal, 
         // null means ChatGPT's current selection; only an omitted value gets the historical default.
         model: options.model === undefined ? DEFAULT_HELPER_CHAT_MODEL : options.model,
         reasoningEffort: options.reasoningEffort === undefined ? 'high' : options.reasoningEffort,
+        ...(options.exactModel ? { exactModel: true } : {}),
         decisionSourceSessionId: options.sourceSessionId, lifetime: options.lifetime, purpose: 'decision', state: 'queued', owner: null,
         createdAt: Date.now(), conversationId: options.conversationId ?? null });
+      if (!decisionSendCurrent(entry)) throw new Error('The active profile or Instant model changed before Send.');
       await commit(append(current, entry));
       return entry;
     });
     signal.throwIfAborted();
+    if (!decisionSendCurrent(queued)) throw new Error('The active profile or Instant model changed before Send.');
     await deliveryHooks?.wakeDecision?.(queued, signal);
     signal.throwIfAborted();
     return await answer;

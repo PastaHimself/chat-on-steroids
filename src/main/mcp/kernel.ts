@@ -86,6 +86,7 @@ import {
   retiredWorkerForConversation,
   stageQueuedWorkerRevivals,
   swarmRunning,
+  instantReaderRestricted,
   isReviewerConversation
 } from '../agents.js';
 import type { SurfaceId } from './surfaces.js';
@@ -153,6 +154,17 @@ function workerConnectionProfileRefusal(caller: CallCaller): string | null {
   const owner = caller.conversationId ? workerPrimeOwner(caller.conversationId) : null;
   return owner?.owned && owner.setupProfileId && caller.setupProfileId &&
     owner.setupProfileId !== caller.setupProfileId ? WORKER_CONNECTION_PROFILE_REFUSAL : null;
+}
+
+// Headerless plan recovery does not assign a caller identity. Limit it to
+// ordinary, non-worker chats and recheck mutable policy at the plan write.
+export function allowsAnchoredPlan(conversationId: string): boolean {
+  return getConfig().multiAgent.allowUnattributedCalls && !strictChatAllowlistEnabled() &&
+    !isChatBlocked(conversationId) && !compactingConversation(conversationId) && !rotationFenced(conversationId) &&
+    !workerPrimeOwner(conversationId).owned && !isReviewerConversation(conversationId) &&
+    !instantReaderRestricted(conversationId) && !instantReaderRestricted(null) &&
+    !retiredWorkerForConversation(conversationId) && !dormantWorkerNotice(conversationId) &&
+    !silentCeilingWorkerNotice(conversationId) && !endedWorkerNotice(conversationId);
 }
 
 const untrustedNoticeEpisodes = new Map<string, true>();
@@ -901,17 +913,17 @@ async function dispatchTracked(
   // A chat being compacted is refused on the same terms, so it waits on the same terms.
   if (
     !context.caller.conversationId &&
-    (strictChatAllowlistEnabled() || anyChatBlocked() || anyContinuationOpen()) &&
+    (strictChatAllowlistEnabled() || anyChatBlocked() || anyContinuationOpen() || instantReaderRestricted(null)) &&
     requestId
   ) {
     const blockReason = [
       anyChatBlocked() ? 'chat_blocked' : '', anyContinuationOpen() ? 'compact_open' : '',
-      strictChatAllowlistEnabled() ? 'strict_allowlist' : ''
+      strictChatAllowlistEnabled() ? 'strict_allowlist' : '', instantReaderRestricted(null) ? 'instant_read_only' : ''
     ].filter(Boolean).join('+');
     setCallerConversation(
       context,
       await holdForPageEvidence(blockReason,
-        'While a chat is blocked, a Compact & Resume is open or the strict chat allowlist is on, every call without proof waits so a block cannot be bypassed.',
+        'A chat protection is active. Calls without proof wait for identity before executing.',
         name, surface, startedAt, identityWindow(REQUEST_ID_GRACE_MS), requestId)
     );
   }
@@ -932,6 +944,7 @@ async function dispatchTracked(
     ? await conversationAccessRefusal(context.caller.conversationId)
     : isChatBlocked(context.caller.conversationId) ? BLOCKED_CHAT_REFUSAL : null) ??
     workerConnectionProfileRefusal(context.caller) ??
+    instantToolRefusal(context.caller.conversationId, surface, name, args) ??
     // A turn being stopped to continue in a fresh one: nothing runs until the stop shows.
     (rotationFenced(context.caller.conversationId) ? ROTATION_FENCE_REFUSAL : null);
   let silentFinishAuthorized = false;
@@ -1654,7 +1667,7 @@ export function createRegistrar(server: McpServer | null, ctx: ToolContext, surf
     register(name, config, unchecked) {
       names.push(name);
       const readOnly = config.annotations?.readOnlyHint === true;
-      const handler: typeof unchecked = async args => reviewerRefusal(name, readOnly, args) ?? unchecked(args);
+      const handler: typeof unchecked = async args => reviewerRefusal(name, readOnly, args, surface) ?? unchecked(args);
       handlers.set(name, { description: config.description, run: async args => {
         const parsed = await config.inputSchema.safeParseAsync(args);
         if (parsed.success) return handler(parsed.data);
@@ -1714,6 +1727,22 @@ const REVIEWER_TOOLS = new Set(['exec_command', 'write_stdin']);
 /** The agents actions a reviewer keeps: seeing its run and finishing with its report, never starting or waking a worker. */
 const REVIEWER_AGENT_ACTIONS = new Set(['status', 'finish']);
 
+// Unlike a Goal reviewer, auto-checked Instant jobs cannot run commands, start work
+// elsewhere or rely on third-party readOnlyHint annotations. Include nested dispatches.
+const INSTANT_READ_TOOLS = new Set(['read', 'find', 'view_image']);
+
+function instantToolRefusal(conversationId: string | null | undefined, surface: SurfaceId, name: string, args: unknown): string | null {
+  if (!instantReaderRestricted(conversationId)) return null;
+  if (surface === 'core') {
+    if (INSTANT_READ_TOOLS.has(name)) return null;
+    const action = name === 'agents' && args && typeof args === 'object' ? (args as { action?: unknown }).action : undefined;
+    if (conversationId && typeof action === 'string' && REVIEWER_AGENT_ACTIONS.has(action)) return null;
+  }
+  return conversationId
+    ? 'TOOL_DISABLED: This Instant task is read-only. Use Core read, find, view_image or agents status/finish.'
+    : 'TOOL_DISABLED: A read-only Instant task is active and the calling chat could not be verified.';
+}
+
 /**
  * The Goal step reviewer reviews; it does not author (#1832, Haz's review on #1879). In its own
  * chat, a tool not marked read-only is refused before it runs, and so is every agents action but
@@ -1721,7 +1750,9 @@ const REVIEWER_AGENT_ACTIONS = new Set(['status', 'finish']);
  * reads diffs and runs tests with them. They are not read-only, and the Settings row and AGENTS.md
  * say so rather than promising it. A call whose chat is not known is not a reviewer's.
  */
-export function reviewerRefusal(name: string, readOnly: boolean, args?: unknown): ToolResult | null {
+export function reviewerRefusal(name: string, readOnly: boolean, args?: unknown, surface: SurfaceId = 'plugins'): ToolResult | null {
+  const instant = instantToolRefusal(currentCall()?.caller.conversationId, surface, name, args);
+  if (instant) return fail(instant);
   if (readOnly || REVIEWER_TOOLS.has(name) || !isReviewerConversation(currentCall()?.caller.conversationId)) return null;
   const action = name === 'agents' && args && typeof args === 'object' ? (args as { action?: unknown }).action : undefined;
   if (name === 'agents' && typeof action === 'string' && REVIEWER_AGENT_ACTIONS.has(action)) return null;

@@ -3879,15 +3879,24 @@ var CLF_DOM = (() => {
     }
     return false;
   }
+  const modelPickerVisible = node => node?.isConnected && !node.closest('[hidden],[aria-hidden="true"],[inert]') &&
+    node.getClientRects().length > 0 && composerCssVisible(node);
+  // A retained portal can precede the real one in DOM order. Use only a
+  // unique visible, non-closed picker, outside rendered chat or extension UI.
+  // Two actionable markers remain ambiguous even when nested in one portal.
+  const openModelPickers = () => [...document.querySelectorAll(PICKER)].filter(panel => modelPickerVisible(panel) &&
+    !panel.closest(`${OWN_SURFACES},${TURN},[data-turn-key],[data-message-author-role],.markdown,[data-markdown-text-style],[contenteditable]`) &&
+    panel.getAttribute('data-state') !== 'closed' && !panel.closest('[role="menu"][data-state="closed"],[role="dialog"][data-state="closed"]'));
+  const uniqueModelPicker = () => { const panels = openModelPickers(); return panels.length === 1 ? panels[0] : null; };
   function modelPickerAccess(stillCurrent, observe = () => {}, progress = () => {}) {
     const read = async () => { const value = await readPickerState(); observe(value); return value; };
-    const shown = node => node && !node.closest('[hidden],[aria-hidden="true"],[inert]') && node.getClientRects().length > 0;
-    const picker = () => document.querySelector(PICKER);
-    const trigger = modelPickerTrigger;
-    let motion = null, openingRefusal = null;
-    const openPicker = () => {
-      const panel = picker();
-      return panel && panel.closest('[role="menu"],[role="dialog"]')?.getAttribute('data-state') !== 'closed' ? panel : null;
+    const shown = modelPickerVisible;
+    const trigger = modelPickerTrigger, openPicker = uniqueModelPicker;
+    const pickerRoot = panel => panel?.closest('[role="menu"],[role="dialog"]') || panel;
+    let motion = null, openingRefusal = null, openedPanel = null, openedRoot = null, openedDialog = null;
+    const picker = () => {
+      const panel = openPicker();
+      return panel && pickerRoot(panel) === openedRoot ? panel : null;
     };
     const wait = (read, timeout = 3000, pollMs = 0) => new Promise(resolve => {
       let reading = false, dirty = false, done = false;
@@ -3908,10 +3917,17 @@ var CLF_DOM = (() => {
     });
     // Fiber metadata can hydrate after the menu DOM mounted without a further DOM mutation.
     const state = predicate => wait(async () => { const value = await read(); return value && (!predicate || predicate(value)) ? value : null; }, 3000, 250);
-    // The shell trigger needs MAIN ownership proof. A cold account can hydrate
-    // after the first reply, so DOM readiness must refresh that proof as well.
-    const readyTrigger = () => wait(async () => { await read(); return trigger(); }, 15000);
-    const key = (node, value) => { if (!node || !stillCurrent()) return false; node.focus(); node.dispatchEvent(new KeyboardEvent('keydown', { key: value, code: value, bubbles: true, cancelable: true })); return true; };
+    // A cold shell may attach the picker owner to an existing trigger without
+    // changing any DOM. Refresh MAIN's proof on the same bounded cadence as
+    // the open panel, never by clicking an unverified button.
+    const readyTrigger = () => wait(async () => { await read(); return trigger(); }, 15000, 250);
+    const key = (node, value, current = stillCurrent) => {
+      if (!node?.isConnected || !current()) return false;
+      node.focus();
+      if (!node.isConnected || !current()) return false;
+      node.dispatchEvent(new KeyboardEvent('keydown', { key: value, code: value, bubbles: true, cancelable: true }));
+      return true;
+    };
     return {
       state,
       openingRefusal: () => openingRefusal,
@@ -3932,19 +3948,23 @@ var CLF_DOM = (() => {
         // Wait for that surface, then use the same owned Chat transition before
         // interpreting account choices. Work's picker is not a denied Chat model.
         progress('trigger');
-        if (!await readyTrigger()) return null;
+        // MAIN deliberately withholds ownership for two visible panels. Do not
+        // spend the hydration timeout waiting for ownership we must not acquire.
+        if (openModelPickers().length > 1 || !await readyTrigger()) return null;
         progress('chat-surface');
         if (!await prepareChatModelSurface(stillCurrent)) return null;
-        // A retained exit-animation node is not an open native menu.
-        if (!openPicker()) {
+        const panels = openModelPickers();
+        if (panels.length > 1) return null;
+        if (!panels.length) {
           progress('open');
           const button = await readyTrigger();
           const beforeEnter = await read();
           const selectedBefore = beforeEnter?.choices.find(choice => choice.bucket === beforeEnter.currentBucket);
           const nativeBefore = button?.getAttribute('data-selected-reasoning-effort');
-          if (!key(button, 'Enter')) return null;
+          const beforeOpen = openModelPickers();
+          if (beforeOpen.length > 1 || (!beforeOpen.length && !key(button, 'Enter'))) return null;
           if (!await wait(openPicker, 1500)) {
-            if (!stillCurrent()) return null;
+            if (!stillCurrent() || openModelPickers().length > 1) return null;
             // A cold or background button may remount during hydration or ignore synthetic Enter
             // without window focus; re-acquire the trigger and fall back once before failing.
             const retryButton = await readyTrigger();
@@ -3959,10 +3979,14 @@ var CLF_DOM = (() => {
             if (changedSelection || nativeBefore !== retryButton.getAttribute('data-selected-reasoning-effort')) {
               openingRefusal = 'changed'; return null;
             }
-            if (!openPicker()) {
-              const reopened = retryButton !== button && key(retryButton, 'Enter') && await wait(openPicker, 1000);
+            const prior = openModelPickers();
+            if (prior.length > 1) return null;
+            if (!prior.length) {
+              if (retryButton !== button && key(retryButton, 'Enter')) await wait(openPicker, 1000);
               if (!stillCurrent()) return null;
-              if (!reopened && !openPicker()) {
+              const afterOpen = openModelPickers();
+              if (afterOpen.length > 1) return null;
+              if (!afterOpen.length) {
                 // A second Enter on a remounted trigger can change the selected
                 // effort without opening a portal, just like the first Enter.
                 const afterRetry = await read();
@@ -3974,35 +3998,41 @@ var CLF_DOM = (() => {
                 if (retryChanged || nativeBefore !== retryButton.getAttribute('data-selected-reasoning-effort')) {
                   openingRefusal = 'changed'; return null;
                 }
-                retryButton.click();
+                const beforeClick = openModelPickers();
+                if (beforeClick.length > 1) return null;
+                if (!beforeClick.length) retryButton.click();
                 if (!await wait(openPicker, 1500)) return null;
               }
             }
           }
         }
-        progress('read'); return state();
+        openedPanel = openPicker();
+        if (!openedPanel) return null;
+        openedRoot = pickerRoot(openedPanel); openedDialog = openedPanel.closest('[role="dialog"]');
+        progress('read'); return state(() => Boolean(picker()));
       },
       async close() {
         try {
-        if (!stillCurrent()) return false;
-        const panel = picker();
-        if (!panel) return true;
-        const dialog = panel.closest('[role="dialog"]'), active = document.activeElement;
-        if (!shown(panel) && !shown(dialog)) return true;
-        // Escape belongs inside the picker focus trap, not to its outside trigger.
-        // A dispatched key is only an attempt: native unmount/animation owns closure.
-        if (!key(panel.contains(active) || dialog?.contains(active) ? active : panel, 'Escape')) return false;
-        const closed = Boolean(await wait(() => !shown(picker()) && (!dialog?.isConnected || !shown(dialog))));
-        // Rebind passive selection proof to the closed trigger, not the removed
-        // menu node. Reading metadata never reopens or changes the picker.
-        if (closed && stillCurrent()) await read();
-        return closed && stillCurrent();
+          if (!stillCurrent()) return false;
+          const panels = openModelPickers(), current = panels[0];
+          if (panels.length > 1 || (current && pickerRoot(current) !== openedRoot)) return false;
+          if (!openedPanel) return true;
+          const panel = current || openedPanel;
+          const dialog = panel.closest('[role="dialog"]') || openedDialog, active = document.activeElement;
+          // Escape belongs inside this picker focus trap, not to its outside trigger.
+          // An already closing panel is not a key target, but we still wait for release.
+          const focus = shown(active) && (panel.contains(active) || dialog?.contains(active)) ? active : panel;
+          if (current && !key(focus, 'Escape', () => stillCurrent() && picker() === current)) return false;
+          const closed = Boolean(await wait(() => !modelPickerVisible(panel) && !modelPickerVisible(dialog) && !openModelPickers().length));
+          // Refresh selection proof after native release. A metadata read never reopens the picker.
+          if (closed && stillCurrent()) await read();
+          return closed && stillCurrent();
         } finally { motion?.remove(); motion = null; }
       },
       // `home` is the version to come back to: with no row for it in the list there is no way back, so the
       // list is not used to leave it (#2305: a version in the "Older models" submenu has no row at all).
       async version(version, home) {
-        const before = await state(); if (!before || !stillCurrent()) return null;
+        const before = await state(); if (!before || !stillCurrent() || !picker()) return null;
         const versionRows = () => [...(picker()?.querySelectorAll('[role="menuitemradio"]') || [])].filter(shown);
         if (before.version === version && !versionRows().length) return before;
         const label = before.versions.find(v => v.id === version)?.label;
@@ -4025,14 +4055,44 @@ var CLF_DOM = (() => {
           const back = homeLabel ? versionRows().filter(node => pickerVersionNamed(node, homeLabel) && node.getAttribute('aria-disabled') !== 'true') : [];
           return rows.length === 1 && (!homeLabel || back.length === 1) ? rows[0] : null;
         }, listWasOpen ? 600 : 3000);
-        if (!key(option, 'Enter')) return null;
-        return state(next => next.version === version && !versionRows().length);
+        if (!key(option, 'Enter', () => stillCurrent() && shown(option) && picker()?.contains(option))) return null;
+        return state(next => picker() && next.version === version && !versionRows().length);
       },
       async bucket(bucket) {
         let current = await state();
-        const press = direction => {
-          const controls = [...(picker()?.querySelectorAll('[role="menuitem"][aria-keyshortcuts]') || [])].filter(node => shown(node) && node.getAttribute('aria-keyshortcuts').includes('ArrowRight'));
-          return controls.length === 1 && key(controls[0], direction);
+        let usedPower = false;
+        const outsidePrompt = node => !node.closest(`${OWN_SURFACES},${TURN},[data-turn-key],.markdown,[data-markdown-text-style],[contenteditable]`);
+        const powerRow = (panel, index, size) => {
+          // The Radix shell also exposes the keyboard owner as a Power row
+          // without aria-keyshortcuts (steipete/oracle#518). Keep the fallback
+          // tied to the route-owned trigger, the menu it opened and its one
+          // native thumb; slider positions are not model/effort identities.
+          const owner = trigger(), menu = panel?.closest('[role="menu"]');
+          if (!shown(panel) || !panel.matches('[data-model-picker-view="simple"]') || !outsidePrompt(panel) ||
+              !menu || menu.getAttribute('data-state') === 'closed' ||
+              !owner?.matches('button[data-codex-intelligence-trigger="true"][aria-haspopup="menu"][aria-expanded="true"]') ||
+              owner.getAttribute('data-clf-picker-route') !== location.pathname || !owner.id ||
+              document.getElementById(owner.id) !== owner || menu.getAttribute('aria-labelledby') !== owner.id) return null;
+          const rows = [...panel.querySelectorAll('[role="menuitem"][data-reasoning-slider="true"]')].filter(modelPickerVisible);
+          const row = rows[0];
+          if (rows.length !== 1 || !outsidePrompt(row) || row.closest('[role="menu"]') !== menu ||
+              row.matches('[aria-disabled="true"],[data-disabled],:disabled')) return null;
+          const sliders = [...row.querySelectorAll('[data-model-picker-power-slider]')];
+          if (sliders.length !== 1 || sliders[0].closest('[role="menuitem"]') !== row) return null;
+          const thumbs = [...sliders[0].querySelectorAll('[role="slider"]')];
+          const thumb = thumbs[0];
+          return thumbs.length === 1 && outsidePrompt(thumb) && thumb.getAttribute('aria-valuemin') === '0' &&
+            thumb.getAttribute('aria-valuemax') === String(size - 1) &&
+            thumb.getAttribute('aria-valuenow') === String(index) ? row : null;
+        };
+        const press = (direction, index, size) => {
+          const panel = picker();
+          const controls = [...(panel?.querySelectorAll('[role="menuitem"][aria-keyshortcuts]') || [])].filter(node => shown(node) && node.getAttribute('aria-keyshortcuts').includes('ArrowRight'));
+          if (controls.length) return controls.length === 1 && key(controls[0], direction);
+          const row = powerRow(panel, index, size);
+          if (!key(row, direction, () => stillCurrent() && powerRow(picker(), index, size) === row)) return false;
+          usedPower = true;
+          return true;
         };
         for (let count = 0; current && count < 48; count++) {
           if (current.currentBucket === bucket) return current;
@@ -4042,15 +4102,16 @@ var CLF_DOM = (() => {
           if (from < 0 || to < 0) return null;
           const step = to > from ? 1 : -1, direction = step > 0 ? 'ArrowRight' : 'ArrowLeft';
           let at = from + step;
-          if (!press(direction)) return null;
+          if (!press(direction, from, order.length)) return null;
           // On a lane it cannot read the picker reads as nothing: that proves the move, and the
           // next key goes on toward a lane it can read. Nothing is selected on the way.
           while (at !== to && !current.choices.some(c => c.bucket === order[at])) {
-            if (!await wait(async () => !await read()) || !press(direction)) return null;
+            if (!await wait(async () => !await read()) || !press(direction, at, order.length)) return null;
             at += step;
           }
           const version = current.version, expected = order[at];
-          current = await state(next => next.version === version && next.currentBucket === expected);
+          current = await state(next => next.version === version && next.currentBucket === expected &&
+            (!usedPower || powerRow(picker(), at, order.length)));
         }
         return null;
       }
@@ -4059,8 +4120,9 @@ var CLF_DOM = (() => {
   // The current native picker or closed trigger carries the MAIN-world snapshot.
   // The route stamp prevents a retained composer from lending another chat proof.
   function visibleModelSelection() {
-    const node = document.querySelector(PICKER) || modelPickerTrigger();
-    if (node?.getAttribute('data-clf-selected-route') !== location.pathname) return null;
+    const panels = openModelPickers();
+    const node = panels.length === 1 ? panels[0] : panels.length === 0 ? modelPickerTrigger() : null;
+    if (!modelPickerVisible(node) || node.getAttribute('data-clf-selected-route') !== location.pathname) return null;
     const model = node?.getAttribute('data-clf-selected-model'), reasoningEffort = node?.getAttribute('data-clf-selected-effort');
     return model && /^[a-zA-Z0-9._-]{1,80}$/.test(model) && ['none','minimal','low','medium','high','xhigh','max','ultra','pro'].includes(reasoningEffort)
       ? { model, reasoningEffort } : null;
@@ -4148,8 +4210,9 @@ var CLF_DOM = (() => {
     const route = location.pathname;
     const interrupt = event => { if (event.isTrusted) ownershipLost = true; };
     const owned = () => {
-      const panel = cleaning && document.querySelector(PICKER);
-      if (location.pathname !== route || !cleanupCurrent() || (panel && inspectedPanel && panel !== inspectedPanel)) ownershipLost = true;
+      const panels = cleaning ? openModelPickers() : [], panel = panels[0];
+      if (location.pathname !== route || !cleanupCurrent() || panels.length > 1 ||
+          (panel && inspectedPanel && panel !== inspectedPanel)) ownershipLost = true;
       return !ownershipLost;
     };
     const inspecting = () => {
@@ -4173,7 +4236,7 @@ var CLF_DOM = (() => {
     document.addEventListener('keydown', interrupt, true);
     try {
       original = await ui.open();
-      inspectedPanel = document.querySelector(PICKER);
+      inspectedPanel = uniqueModelPicker();
       if (!original) { failure('picker_unavailable'); return null; }
       previous = original.choices.find(c => c.bucket === original.currentBucket);
       if (!nativeReasoningMatches(previous, nativeOwned, onFallback)) { failure('restore_failed'); return null; }
@@ -4190,7 +4253,7 @@ var CLF_DOM = (() => {
         const state = await ui.version(version.id, original.version);
         if (!inspecting()) break;
         if (!state) { skipped += 1; continue; }
-        inspectedPanel = document.querySelector(PICKER);
+        inspectedPanel = uniqueModelPicker();
         collectModelChoices(result, state);
       }
       if (!result.size) throw new Error('model_unconfirmed');
@@ -4208,7 +4271,7 @@ var CLF_DOM = (() => {
           // A picker that never left the opening version is already home. If it
           // has been closed externally, never reopen it to repair the selection.
           if (matchesOriginal(at)) restored = true;
-          else if (document.querySelector(PICKER) && canTouch() &&
+          else if (uniqueModelPicker() && canTouch() &&
               (at?.version === original.version || await ui.version(original.version))) {
             restored = Boolean(matchesOriginal(await ui.bucket(original.currentBucket)));
           }
@@ -4253,7 +4316,7 @@ var CLF_DOM = (() => {
     }
     return [...byFamily].slice(0, 6).map(([key, efforts]) => `${String(key).slice(0, 24)}:${[...efforts].join('/')}`).join(' ').slice(0, 160);
   }, '');
-  async function selectModelSettings(model, effort, stillCurrent = () => true, diagnostic, onCatalog) {
+  async function selectModelSettings(model, effort, stillCurrent = () => true, diagnostic, onCatalog, exact = false) {
     modelSelectionWhy = '';
     const started = Date.now(), pair = choice => choice ? { model: choice.id, effort: choice.effort } : null;
     const trace = { attempt: 1, phase: 'passive', outcome: 'pending', failure: null, failedPhase: null, failedVersion: null,
@@ -4298,12 +4361,17 @@ var CLF_DOM = (() => {
     };
     let result = false, discovered = null;
     const choose = async () => {
+      // Instant-mode submissions name an observed native family and effort, not a preference
+      // that an older picker label or a neighbouring reasoning tier may satisfy.
+      if (exact && (!model || !effort)) return selectionFailed('an exact model and effort are required', 'not-offered');
       if (!model && !effort) return true;
       let nativeOwned = nativeReasoningOwned();
       // The page's own picker state, read without opening anything. A worker tab opens with its model
       // in the address and ChatGPT applies it; opening the picker only to prove that left its closing
       // animation unfinished in a hidden, throttled tab, its focus scope hid the composer, and every
       // worker failed "after model selection" (#1086). The same account-evaluated proof as below.
+      // Even an inactive retained marker can leave a native focus trap or stale
+      // passive metadata. Keep the no-portal fast path conservative.
       if (!document.querySelector(PICKER)) {
         const passive = await readPickerState(); observe(passive);
         const now = passive?.choices.find(choice => choice.bucket === passive.currentBucket);
@@ -4361,7 +4429,7 @@ var CLF_DOM = (() => {
         // An unreadable current model offers nothing, so the request stays unconfirmed.
         const modelRank = choice => !model ? (current?.familyId && choice.familyId === current.familyId ? 2 : 0)
           : choice.familyId === model || choice.id === model ? 2
-          : name && normalizeModelLabel(choice.familyLabel) === name ? 1 : 0;
+          : !exact && name && normalizeModelLabel(choice.familyLabel) === name ? 1 : 0;
         // Every available choice of the requested model, read once across versions, so the effort
         // can be resolved against what the account actually offers before anything is moved.
         const offered = [], seen = [], skipped = [];
@@ -4423,7 +4491,7 @@ var CLF_DOM = (() => {
         if (skipped.length && !offered.length) return unreadable();
         phase('resolve');
         let wantedEffort = effort;
-        if (effort && offered.length && !offered.some(entry => entry.choice.effort === effort)) {
+        if (!exact && effort && offered.length && !offered.some(entry => entry.choice.effort === effort)) {
           if (skipped.length) return unreadable();
           const ladder = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
           const target = ladder.indexOf(effort);
@@ -4872,6 +4940,14 @@ var CLF_DOM = (() => {
     pluginInstalledButtons,
     pluginManagementIdle,
     selectModelSettings,
+    supportsStrictModelSelection: true,
+    // Passive proof after draft insertion. Never move a picker under a ready Send button.
+    async exactModelCurrent(model, effort) {
+      const picker = await readPickerState();
+      const choice = picker?.choices.find(item => item.bucket === picker.currentBucket);
+      return !!model && !!effort && !!choice?.available && (choice.id === model || choice.familyId === model) &&
+        choice.effort === effort && nativeReasoningMatches(effort, nativeReasoningOwned());
+    },
     modelSelectionFailure: () => modelSelectionWhy,
     temporaryChatReady: () => safe(() => {
       // The page's own state, where a mounted turn has published it. The glyph below is the only

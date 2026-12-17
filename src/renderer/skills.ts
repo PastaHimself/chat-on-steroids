@@ -93,6 +93,7 @@ const scopeLabel = (skill: LibrarySkill): string => skill.scope === 'repo' ? t('
 /** The app's own slash commands, offered in the composer menu and recognized when typed at the start of a message. */
 export const APP_COMMANDS = [
   { command: 'plan', name: 'Plan', description: 'Turn the next composer request into editable stages.', glyph: 'i-steps' },
+  { command: 'instant', name: 'Instant', description: 'Plan small tasks for Instant workers.', glyph: 'i-bolt' },
   { command: 'goal', name: 'Goal', description: 'Pursue a saved objective and stop when it is complete.', glyph: 'i-target' },
   { command: 'loop', name: 'Loop', description: 'Keep continuing toward the saved objective.', glyph: 'i-loop' },
   { command: 'compact', name: 'Compact', description: 'Compact this chat and resume it in a fresh conversation.', glyph: 'i-copy' },

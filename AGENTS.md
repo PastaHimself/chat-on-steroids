@@ -1782,6 +1782,19 @@ configuration is discarded by normal config validation; historical recordings re
 
 ## 11. Composer, input queue, generated plans and Astra finish
 
+### Instant Mode (fork extension)
+
+`/instant` is a distinct, explicitly approved plan and worker queue in the normal composer.
+The verified Instant prime drafts the plan and may summarize finished worker results without
+executing tools or approving actions. The controller and queue own readiness and durable dispatch
+claims; the existing agent broker owns worker identity, capability checks, and actual admission.
+A backlog entry advances only after its assignment reports and the eligible check passes or the
+user accepts it inline. Automatic JSON checks are structural, not proof of facts or correctness.
+In New Chat, an approved plan reserves its existing outbox UUID for one exact Instant setup
+message. A matching native first-message receipt, recorded session, project and profile must
+agree before the queue can start. No chosen or ambient alternate chat and no replay after an
+ambiguous send. The effective model, scope and worker cap stay binding. See [Instant Mode](docs/instant-mode.md).
+
 **Intent:** the user can send, correct, schedule and inspect work without losing authored text
 or duplicating a message after an ambiguous browser outcome. One outbox owns all delivery.
 
@@ -3373,6 +3386,13 @@ visiting unrelated versions; a display caption or denied choice cannot take that
 A visible option, an English label, a remembered release name or “Upgrade required” is not
 entitlement. Do not enumerate every model × effort or create helper tabs to compensate for an
 uncertain catalog. Exact family rules live in `shared/chat-models.ts`.
+
+Picker actions and open-panel evidence use a single visible native picker. A retained closing,
+hidden, or inert portal is neither a key target nor selection proof. If two visible panels could
+own the action, stop rather than choosing one by DOM order. The Power slider variant without
+`aria-keyshortcuts` must be linked to the route-owned trigger; its numeric position corroborates
+rather than replaces the account-evaluated lane readback. Instant requires its exact pair before
+Send and does not substitute a different model when confirmation fails.
 
 Model-selection diagnostics (#2085) are observation only. `selectModelSettings` retains its boolean
 result and three-argument callers; an optional fourth callback reports bounded phase snapshots from

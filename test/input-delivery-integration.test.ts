@@ -2119,6 +2119,85 @@ it('revokes a claimed send via IPC, fences pre-send authorization and records a 
   expect((await post('/input/ack', { id: row.id, owner: 'page', conversationId, messageId: 'native-late' })).body.ok).toBe(true);
   expect((await input.listInputs())[0]).toMatchObject({ state: 'cancelled', historyRecorded: true, messageId: 'native-late' });
 });
+it.each(['legacy', 'direct', 'invalid', 'clarification'] as const)('uses the strict planner bridge and handles %s replies end to end', async format => {
+  const catalog = await import('../src/main/chat-models.js');
+  const defaults = defaultConfig();
+  const idea = 'Locate the license file without modifying it.';
+  const tasks = [{ id: 't1', task: idea, verify: 'Cite the path.', dependsOn: [] }];
+  catalog.resetChatModelsForTests();
+  try {
+    await saveConfig({ ...defaults, multiAgent: { ...defaults.multiAgent, enabled: true },
+      goal: { ...defaults.goal, helperModel: 'gpt-6', helperReasoning: 'high' } });
+    await writeDurableNow('chat-models', { observedAt: Date.now(),
+      models: [{ id: 'gpt-6', label: 'GPT-6', efforts: ['none', 'high'] }] });
+    await catalog.restoreChatModels();
+    const session = await createSession({ title: 'Instant proposal', conversationId: randomUUID() });
+    const answer = handlers.get('instant:plan')!(null, { sessionId: session.id, projectId: null, idea, concurrency: 1 });
+    await vi.waitFor(async () => expect(await input.pendingBrowserInputs()).toHaveLength(1));
+    const { id } = (await input.listInputs())[0]!;
+    const claim = { id, owner: 'instant-page', conversationId: null, requiresAuthorization: true };
+    expect((await post('/input/claim', claim)).body.input).toBeNull();
+    const exact = { ...claim, strictModelCapable: true };
+    expect((await post('/input/claim', exact)).body.input).toMatchObject({
+      text: expect.stringContaining(idea), model: 'gpt-6', reasoningEffort: 'none',
+      lifetime: 'temporary-planner', exactModel: true
+    });
+    expect((await post('/input/claim', { ...exact, authorize: true })).body.ok).toBe(true);
+    expect((await post('/input/ack', exact)).body.ok).toBe(true);
+    const response = JSON.stringify(format === 'legacy' ? { action: 'continue', reply: JSON.stringify({ tasks }) } :
+      format === 'direct' ? { tasks } :
+        format === 'clarification' ? { question: 'Which license file?' } : { tasks: [{ id: 'secret-id-a', task: 'sensitive-transcript-marker', 'private-key-marker': 'secret-value', dependsOn: [] }] });
+    expect((await post('/input/answer', { ...exact, response })).body.ok).toBe(true);
+    if (format === 'invalid') {
+      expect(await answer).toMatchObject({ ok: false, error: expect.stringContaining('invalid tasks') });
+      const entry = logger.getLog().findLast(row => row.message.startsWith('instant: planner reply rejected '));
+      expect(entry?.message).toContain('"failure":"shape"');
+      expect(entry?.message).toContain('tasks.[].verify');
+      expect(entry?.message).not.toMatch(/sensitive-transcript-marker|private-key-marker|secret-id-a|secret-value|Locate the license/);
+    } else if (format === 'clarification') {
+      const reply = await answer;
+      expect(reply).toMatchObject({ ok: true, data: { kind: 'clarification', text: 'Which license file?' } });
+      expect(reply.data).not.toHaveProperty('planId');
+      expect(await input.pendingBrowserInputs()).toHaveLength(0);
+    } else {
+      expect(await answer).toMatchObject({ ok: true, data: { tasks, workerModel: 'gpt-6' } });
+    }
+    expect((await handlers.get('instant:status')!(null, session.id)).data).toBeNull();
+  } finally {
+    catalog.resetChatModelsForTests();
+    await writeDurableNow('chat-models', null);
+  }
+});
+it.each(['claim', 'before permit', 'during permit'] as const)('revokes an exact Instant prime at %s when its live scope changes', async at => {
+  let profileCurrent = true;
+  const controller = new AbortController();
+  const answer = input.requestBrowserDecision('Private prime task', controller.signal, {
+    lifetime: 'temporary-planner', exactModel: true, model: 'gpt-6', reasoningEffort: 'none',
+    canSend: () => profileCurrent
+  }).then(() => null, (error: Error) => error);
+  const rename = fs.rename;
+  let writing: ReturnType<typeof vi.spyOn> | null = null;
+  try {
+    await vi.waitFor(async () => expect(await input.pendingBrowserInputs()).toHaveLength(1));
+    const { id } = (await input.listInputs())[0]!;
+    const claim = { id, owner: 'instant-prime-page', conversationId: null, requiresAuthorization: true, strictModelCapable: true };
+    if (at === 'claim') {
+      profileCurrent = false;
+      expect((await post('/input/claim', claim)).body.input).toBeNull();
+    } else {
+      expect((await post('/input/claim', claim)).body.input).toMatchObject({ exactModel: true });
+      if (at === 'before permit') profileCurrent = false;
+      else writing = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+        if (String(to).endsWith('session-input.json')) profileCurrent = false;
+        return rename(from, to);
+      });
+      expect((await post('/input/claim', { ...claim, authorize: true })).body.ok).toBe(false);
+    }
+    await expect(answer).resolves.toMatchObject({ message: 'The active profile or Instant model changed before Send.' });
+    expect((await input.listInputs()).find(row => row.id === id)).toMatchObject({ state: 'cancelled' });
+  } finally { writing?.mockRestore(); controller.abort(); }
+});
+
 it('completes only an explicitly temporary planner over HTTP without inventing a conversation id', async () => {
   const controller = new AbortController();
   const answer = input.requestBrowserDecision('Transient plan context', controller.signal, { lifetime: 'temporary-planner' });

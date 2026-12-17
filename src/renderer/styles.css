@@ -4471,6 +4471,8 @@ select option::checkmark { order: 1; margin-inline-start: auto; color: var(--ink
 #composerSettings:not(.mode-picker) #automationSwitch { display: none; }
 #composerSettings[data-mode]:not([data-mode=off]) > summary { color: var(--accent); background: var(--control-selected); }
 #automationSwitch { display: flex; flex-direction: column; gap: 2px; padding: 0; background: transparent; }
+#automationSwitch .mode-radio-group { display: flex; flex-direction: column; gap: 2px; }
+#automationSwitch #composerInstant:hover:not(:disabled) { background: var(--hover); }
 #automationSwitch button { justify-content: flex-start; padding: 10px; gap: 10px; box-shadow: none; background: transparent; transition: none; }
 #automationSwitch button[aria-checked=true] { background: var(--control-selected); }
 #automationSwitch .mode-copy { flex: 1; min-width: 0; }

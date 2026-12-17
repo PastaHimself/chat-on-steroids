@@ -153,6 +153,7 @@ import { APPROVAL_PROGRESS_PREFIX, APPROVAL_REPAIR_DEFERRED_TEXT, APPROVAL_WAITI
 import {
   autoCompactionReady,
   automaticCompactionAllowed,
+  withSessionMutationFence,
   conversationWasSuperseded,
   findSessionByConversation,
   getSession,
@@ -174,7 +175,8 @@ import {
 } from './session/store.js';
 import { inFlightMcpRequests, inFlightToolCalls, onRunningToolChange, runningToolCalls, runningToolConversations, runningToolProgress, sentResults, settlingToolCalls } from './mcp/call-context.js';
 import { idlePageCloseAfterMs, selectIdlePages, type IdlePageFacts } from './idle-page-close.js';
-import { automaticSendRefusal, chatsAtOnceStatus, noteChatLimit, restoreChatsAtOnce, setWorkingChatsSource } from './chats-at-once.js';
+import { authorizeInstantSend } from './instant-authority.js';
+import { automaticPauseRefusal, automaticSendRefusal, chatsAtOnceStatus, noteChatCapacityReleased, noteChatLimit, restoreChatsAtOnce, setWorkingChatsSource } from './chats-at-once.js';
 import { nativeHandoffPrompt } from './session/handoff-prompt.js';
 import { DEFAULT_HANDOFF_PROMPT, MAX_COMPACT_FOCUS_CHARS } from '../shared/handoff.js';
 import { briefShortfall, resumeBootstrapText } from './session/handoff.js';
@@ -635,6 +637,8 @@ interface DurableCommandSnapshot {
 /** The wire form the extension receives. */
 export interface BridgeCommand {
   id: string;
+  /** Only Instant jobs: never substitute the account default or a nearby picker setting. */
+  exactModel?: true;
   /** Absolute browser-delivery deadline for this leased command. */
   expiresAt: number;
   /** Project entry is navigation authority only; the source composer must never receive the brief. */
@@ -4288,7 +4292,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       }
       // The send check can take seconds: an update allowed meanwhile closed the door behind it.
       if (extensionReloading(req)) return json(res, 200, { input: null }, origin);
-      const input = await claimBrowserInput(body.id, body.owner, target, body.requiresAuthorization === true);
+      const input = await claimBrowserInput(body.id, body.owner, target, body.requiresAuthorization === true,
+        body.strictModelCapable === true);
       // The first message for an existing chat after a new tunnel-client is what the hold learns from.
       if (input && target) noteRouteExistingChatSend(target);
       // The app's own unsent messages for this chat, so the page can replace one left in the composer (#1922).
@@ -4615,7 +4620,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       await bindChatToLinkedProject(recordedSession, chatgptProject).catch(error =>
         logWarn(`projects: chat ${recordedSession} stays outside the project linked to ${chatgptProject}: ${error instanceof Error ? error.message : String(error)}`));
     }
-    if (committed?.wake) wakeBrowserWork();
+    if (committed?.wake) {
+      wakeBrowserWork();
+      noteChatCapacityReleased();
+    }
     return json(res, 200, { sessionId: committed!.sessionId, stored: committed!.stored }, origin);
   }
 
@@ -4933,7 +4941,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       const asTyped = unescapeMarkdown(original);
       const authoredAsTyped = userPromptText(asTyped) ?? asTyped;
       const expected = bootstrapText({ type: 'worker', agent: summary.origin.agentId, task: summary.origin.task,
-        model: null, reasoningEffort: null, runId: '' }, '');
+        model: null, reasoningEffort: null, runId: '' }, '', !!agentInfoForOwnedConversation(id)?.instant);
       if (!openingUserMessage.message.truncated &&
           (authored === expected || authoredAsTyped === expected)) bootstrapMessageId = openingUserMessage.messageId;
     }
@@ -6267,6 +6275,16 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (command.owner && command.owner !== client && !resumeTakeover) {
       return json(res, 409, { error: 'command_taken' }, origin);
     }
+    // A freshly updated background can still talk to an old page. Require a positive
+    // capability from the actual content script and DOM picker before leasing any text.
+    const spec = command.spec;
+    const invitation = spec.type === 'worker'
+      ? swarmState(spec.runId).agents.find(worker => worker.role === 'worker' && worker.id === spec.agent)
+      : null;
+    if (invitation?.instant && (body.strictModelCapable !== true || !await instantPermission(req, command, client, 'redeem'))) {
+      if (!command.owner) drop(command, 'Instant requires a current assignment and the updated extension.');
+      return json(res, 409, { error: 'instant_model_unverified' }, origin);
+    }
     // Renew rather than count another attempt: the app already spent one opening this page,
     // and this is that same attempt arriving. The lease is durable *before* the bootstrap is
     // handed over, so an app restart cannot reopen the same command into a second tab.
@@ -6321,7 +6339,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         return json(res, 503, { error: 'continuation_claim_not_durable', retryable: true }, origin);
       }
     }
-    const described = describe(command, client, claimedSummary);
+    const described = describe(command, client, claimedSummary, !!invitation?.instant);
     if (described.text && (command.spec.type === 'worker' || command.spec.type === 'revive')) {
       // The broker knows whether this *exact* worker was allocated an isolated checkout.
       // Its allocation id survives a restart or a new active run incarnation, unlike the
@@ -6348,7 +6366,22 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         const sourceConversation = primeConversation(command.spec.runId);
         const source = sourceConversation ? await findSessionByConversation(sourceConversation, { requireUnique: true }) : null;
         const sessionId = source?.conversationId === sourceConversation ? source?.id : undefined;
-        described.text = await prepareSessionPrompt(described.text, { sessionId, workingDirectory, subAgent: true });
+        const pinned = invitation?.instant;
+        const prepare = () => prepareSessionPrompt(described.text, { sessionId, workingDirectory, subAgent: true,
+          ...(pinned ? { instantWorker: { readOnly: pinned.mode === 'json-object' || pinned.correctionOnly === true || pinned.readOnly === true } } : {})
+        });
+        if (pinned) {
+          // Preparing a brief reads project instructions. Never let a move or a Compact &
+          // Resume between redemption and preparation pull in a different project's context.
+          if (!sessionId || sessionId !== pinned.sessionId || (source?.projectId ?? null) !== pinned.projectId) {
+            return json(res, 409, { error: 'instant_project_changed' }, origin);
+          }
+          const text = await withSessionMutationFence(sessionId, async current =>
+            current.conversationId === sourceConversation && (current.projectId ?? null) === pinned.projectId
+              ? prepare() : null);
+          if (!text) return json(res, 409, { error: 'instant_project_changed' }, origin);
+          described.text = text;
+        } else described.text = await prepare();
       } else if (workingDirectory) {
         // Revivals carry the prime's latest user-authored message, without repeating Core or
         // source AGENTS. Reassert the same checkout after a restart or worker reuse.
@@ -6472,6 +6505,12 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (!step) return json(res, 200, { ok: false }, origin);
     // Final failure details share the continuation step, so a delayed telemetry RPC cannot lose them.
     if (step === 'model-unconfirmed') observeModelSelection(command, body.modelSelection);
+    // For ordinary workers this route reports telemetry only. A leased Instant tab must
+    // also earn a fresh one-shot permit immediately before the native Send click.
+    const instantAuthorized = step === 'sending' && body.instantPermit === true;
+    if (instantAuthorized && !await instantPermission(req, command, String(body.client), 'send')) {
+      return json(res, 200, { ok: false, instantAuthorized: false }, origin);
+    }
     const previousStep = command.progress?.step;
     const advanced = previousStep === undefined || COMMAND_STEPS.indexOf(step) > COMMAND_STEPS.indexOf(previousStep);
     command.progress = { ...command.progress, step, stepAt: Date.now(), ...(advanced || step === 'sending' ? { stageAt: Date.now() } : {}) };
@@ -6497,7 +6536,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       armDeadline(command);
       const delay = Math.max(1, commandDeadlineDelay(command));
       logInfo(`bridge: ${specKey(command.spec)} reported ${step}; its deadline is ${Math.round(delay / 1000)}s from now`);
-      return json(res, 200, { ok: true, expiresAt: Date.now() + delay }, origin);
+      return json(res, 200, { ok: true, expiresAt: Date.now() + delay, ...(instantAuthorized ? { instantAuthorized } : {}) }, origin);
     }
     return json(res, 200, { ok: true }, origin);
   }
@@ -7464,6 +7503,7 @@ async function startBridgeOnce(epoch: number, prepared?: PreparedBridge): Promis
     notifyBrowserActivity(conversationId);
     // A release that waited for the last running tool call goes ahead now (#2286).
     if (tabReleaseWaiting.size) retryWaitingTabReleases(conversationId);
+    if (!runningToolCalls(conversationId)) noteChatCapacityReleased();
   });
   dropSpawnRequestListener?.();
   dropSpawnRequestListener = onSpawnRequest((workers) => {
@@ -13414,7 +13454,26 @@ function scheduleDeliver(): void {
  * its swarm — travels through the rebind instead, and none of it depends on the model doing
  * anything at all.
  */
-function bootstrapText(spec: CommandSpec, summary: string): string {
+async function instantPermission(
+  req: http.IncomingMessage, command: Command, client: string, phase: 'redeem' | 'send'
+): Promise<boolean> {
+  const spec = command.spec;
+  if (spec.type !== 'worker') return false;
+  const worker = () => swarmState(spec.runId).agents.find(row => row.role === 'worker' && row.id === spec.agent);
+  const assignmentId = worker()?.instant?.assignmentId;
+  const current = () => {
+    const row = worker();
+    return commands.includes(command) && (command.owner === client || (phase === 'redeem' && !command.owner)) &&
+      commandDeadlineDelay(command) > 0 && row?.state === 'invited' && !!row.instant &&
+      row.instant.assignmentId === assignmentId && row.workerAllocationRunId === spec.runId &&
+      row.task === spec.task && !!spec.model && row.model === spec.model && row.reasoningEffort === 'none' &&
+      spec.reasoningEffort === 'none' && !!row.primeConversationId && !isChatBlocked(row.primeConversationId) &&
+      !staleCompanion(req) && !notChosenBrowser(req) && !extensionReloading(req) && !automaticPauseRefusal();
+  };
+  return !!assignmentId && current() && await authorizeInstantSend(assignmentId, spec.runId, spec.agent, phase) && current();
+}
+
+function bootstrapText(spec: CommandSpec, summary: string, exactModel = false): string {
   if (spec.type === 'stop') return '';
   if (spec.type === 'revive') {
     // Written by the broker, out of that worker's own inbox, at the moment the page asks.
@@ -13423,6 +13482,10 @@ function bootstrapText(spec: CommandSpec, summary: string): string {
     return revivalFor(spec.agent, spec.runId)?.text ?? '';
   }
   if (spec.type === 'worker') {
+    if (exactModel) {
+      return `${spec.task}\n\n(Chat On Steroids: you are ${spec.agent}, a one-task Instant worker. ` +
+        `Submit the required report as the final assistant reply. The app reads that reply; do not call agents finish. For task tools only, use the Core connector${ownCoreHint()}.)`;
+    }
     // The brief, then the shortest protocol that still routes: who you are, where reports go,
     // and that other workers are not reachable. Nothing about identity beyond the name,
     // because there is nothing for the model to do about it — this chat was opened for a
@@ -13477,7 +13540,7 @@ function commandModelSelection(command: Command): { model: string | null; reason
   return wakeModelSelection(agent, command.id);
 }
 
-function describe(command: Command, client: string | null, claimedSummary?: string): BridgeCommand {
+function describe(command: Command, client: string | null, claimedSummary?: string, exactModel = false): BridgeCommand {
   const spec = command.spec;
   // Only what this ChatGPT account offers: a Free plan has no picker to confirm a model with (#1766).
   const selection = commandModelSelection(command);
@@ -13489,9 +13552,10 @@ function describe(command: Command, client: string | null, claimedSummary?: stri
     ? client && claimedSummary !== undefined
       ? bootstrapText(spec, claimedSummary)
       : ''
-    : bootstrapText(spec, '');
+    : bootstrapText(spec, '', exactModel);
   return {
     id: command.id,
+    ...(exactModel ? { exactModel: true as const } : {}),
     expiresAt,
     kind: 'open-chat',
     ...(spec.type === 'resume' && commandProject(command) ? {

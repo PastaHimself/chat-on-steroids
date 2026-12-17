@@ -1407,11 +1407,12 @@ async function pairOnce(intent = connectionEpoch, reconnect = false) {
  * The app answers 404 for a command that has been cancelled, superseded, or already
  * sent, so a stale marker types nothing.
  */
-async function redeemCommand(id, client, conversationId = null, projectEntry = false) {
+async function redeemCommand(id, client, conversationId = null, projectEntry = false, strictModelCapable = false) {
   await load();
   if (!id || settled.includes(id)) return { ok: true, command: null };
   const body = { id, client };
   if (projectEntry === true) body.projectEntry = true;
+  if (strictModelCapable === true) body.strictModelCapable = true;
   if (typeof conversationId === 'string' && conversationId) body.conversationId = conversationId;
   const result = await call('/commands/redeem', { method: 'POST', body: JSON.stringify(body) });
   if (result.status === 404) return { ok: true, command: null, gone: true };
@@ -4830,7 +4831,8 @@ const HANDLERS = {
     const selectionCatalogStatus = catalogSource && ['passive', 'picker_without_enumeration', 'incomplete'].includes(message.selectionCatalogStatus)
       ? message.selectionCatalogStatus : undefined;
     const result = await call(typeof message.partial === 'string' ? '/input/progress' : typeof message.response === 'string' ? '/input/answer' : message.fail === true ? '/input/fail' : message.ack === true ? '/input/ack' : '/input/claim', {
-      method: 'POST', body: JSON.stringify({ id, owner, conversationId, selectionCatalog, selectionCatalogStatus, recoveryAction: ['stop', 'stopped'].includes(message.recoveryAction) ? message.recoveryAction : undefined, silenceBusyTurnId: typeof message.silenceBusyTurnId === 'string' ? message.silenceBusyTurnId : undefined, recoveryVeto: message.recoveryVeto === 'page-final' ? 'page-final' : undefined, requiresAuthorization: message.requiresAuthorization === true, authorize: message.authorize === true, partial: typeof message.partial === 'string' ? message.partial.slice(-8000) : undefined, messageId: typeof message.messageId === 'string' ? message.messageId : undefined, error: message.error, detail: typeof message.detail === 'string' && RELEASE_DETAIL.test(message.detail) ? message.detail : undefined, response: typeof message.response === 'string' ? message.response.slice(0, 16001) : undefined, project: typeof message.project === 'string' && /^g-p-[0-9a-f]{32}$/.test(message.project) ? message.project : undefined })
+      method: 'POST', body: JSON.stringify({ id, owner, conversationId, selectionCatalog, selectionCatalogStatus,
+        strictModelCapable: message.strictModelCapable === true ? true : undefined, recoveryAction: ['stop', 'stopped'].includes(message.recoveryAction) ? message.recoveryAction : undefined, silenceBusyTurnId: typeof message.silenceBusyTurnId === 'string' ? message.silenceBusyTurnId : undefined, recoveryVeto: message.recoveryVeto === 'page-final' ? 'page-final' : undefined, requiresAuthorization: message.requiresAuthorization === true, authorize: message.authorize === true, partial: typeof message.partial === 'string' ? message.partial.slice(-8000) : undefined, messageId: typeof message.messageId === 'string' ? message.messageId : undefined, error: message.error, detail: typeof message.detail === 'string' && RELEASE_DETAIL.test(message.detail) ? message.detail : undefined, response: typeof message.response === 'string' ? message.response.slice(0, 16001) : undefined, project: typeof message.project === 'string' && /^g-p-[0-9a-f]{32}$/.test(message.project) ? message.project : undefined })
     });
     if (typeof message.response === 'string' && message.lifetime === 'temporary-planner' && result.ok && result.data?.ok === true && ownsDocument(source)) {
       // Acceptance retires this exact helper immediately. Fresh page proof still
@@ -5547,6 +5549,7 @@ const HANDLERS = {
     const step = typeof message.step === 'string' ? message.step.slice(0, 32) : '';
     if (!id || !step) return { ok: false };
     const body = { id, client: String(message.client || '').slice(0, 64), step,
+      ...(message.instantPermit === true && step === 'sending' ? { instantPermit: true } : {}),
       // The app validates the fixed diagnostic shape; old apps ignore this optional field.
       ...(message.modelSelection && typeof message.modelSelection === 'object' && JSON.stringify(message.modelSelection).length <= 8192
         ? { modelSelection: message.modelSelection } : {}) };
@@ -5554,7 +5557,9 @@ const HANDLERS = {
     const result = await call('/commands/step', { method: 'POST', body: JSON.stringify(body) });
     // A worker's later stage can move its deadline; the page needs the new one (older apps send none).
     const expiresAt = result.data?.expiresAt;
-    return { ok: result.ok === true, ...(Number.isFinite(expiresAt) && expiresAt > 0 ? { expiresAt } : {}) };
+    return { ok: result.ok === true,
+      ...(body.instantPermit ? { instantAuthorized: result.ok === true && result.data?.instantAuthorized === true } : {}),
+      ...(Number.isFinite(expiresAt) && expiresAt > 0 ? { expiresAt } : {}) };
   },
   /** The marked page asking for the one command it was opened for. */
   async redeem(message) {
@@ -5562,7 +5567,8 @@ const HANDLERS = {
       String(message.id || ''),
       String(message.client || ''),
       typeof message.conversationId === 'string' ? message.conversationId : null,
-      message.projectEntry === true
+      message.projectEntry === true,
+      message.strictModelCapable === true
     );
   },
   /**

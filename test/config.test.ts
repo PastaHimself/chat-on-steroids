@@ -915,6 +915,20 @@ describe('shipped defaults', () => {
     expect((await loadConfig()).multiAgent.globalMaxWorkers).toBe(5);
   });
 
+  it('defaults legacy or invalid Instant settings to two and persists explicit limits', async () => {
+    const original = defaultConfig();
+    expect(original.multiAgent.instantMaxWorkers).toBe(2);
+    await saveConfig({ ...original, multiAgent: { ...original.multiAgent, instantMaxWorkers: 1 } });
+    expect((await loadConfig()).multiAgent.instantMaxWorkers).toBe(1);
+    const file = path.join(dir, 'config.json');
+    const stored = JSON.parse(await fs.readFile(file, 'utf8'));
+    for (const invalid of [undefined, 0, 9, 1.5]) {
+      stored.multiAgent.instantMaxWorkers = invalid;
+      await fs.writeFile(file, JSON.stringify(stored), 'utf8');
+      expect((await loadConfig()).multiAgent.instantMaxWorkers).toBe(2);
+    }
+  });
+
   it('requires an explicit opt-in for new worker Git worktrees and persists either choice', async () => {
     const original = defaultConfig();
     expect(original.multiAgent.autoWorktrees).toBe(false);

@@ -3580,6 +3580,45 @@ describe('desktop input delivery and helper ownership', () => {
     expect(live.sent.filter(message => message.type === 'desktop_input' && message.ack)).toHaveLength(confirmed ? 1 : 0);
   });
 
+  it('does not send an Instant planner prompt if the exact picker changes after selection', async () => {
+    live = await harness(`https://chatgpt.com/?cos-input=${inputId}`, {
+      desktop_input: message => ({ ok: true, data: message.authorize || message.fail || message.ack ? { ok: true }
+        : { input: claimed({ model: 'gpt-6', reasoningEffort: 'high', exactModel: true }) } })
+    });
+    const picker = (live.window as any).CLF_DOM;
+    picker.selectModelSettings = vi.fn(async () => true);
+    picker.exactModelCurrent = vi.fn(async () => false);
+    const sent = vi.fn();
+    live.document.querySelector('[data-testid="send-button"]')!.addEventListener('click', sent);
+    expect(await live.runtimeMessage({ type: 'clf-desktop-input', id: inputId, conversationId: null })).toEqual({ ok: false });
+    expect(live.sent.find(item => item.type === 'desktop_input' && item.requiresAuthorization)?.strictModelCapable).toBe(true);
+    expect(picker.selectModelSettings).toHaveBeenCalledWith('gpt-6', 'high', expect.any(Function), expect.any(Function), undefined, true);
+    expect(picker.exactModelCurrent).toHaveBeenCalledWith('gpt-6', 'high');
+    expect(sent).not.toHaveBeenCalled();
+    expect(live.sent.find(item => item.type === 'desktop_input' && item.authorize)).toBeUndefined();
+    expect(live.sent.find(item => item.type === 'desktop_input' && item.fail)?.detail).toBe('model-unconfirmed');
+  });
+
+  it.each(['trigger', 'read', 'unrecognized page text'])('logs only a bounded stage on a strict picker refusal (%s)', async phase => {
+    live = await harness(`https://chatgpt.com/?cos-input=${inputId}`, {
+      desktop_input: message => ({ ok: true, data: message.fail ? { ok: true }
+        : { input: claimed({ model: 'gpt-6', reasoningEffort: 'high', exactModel: true }) } })
+    });
+    const picker = (live.window as any).CLF_DOM;
+    picker.selectModelSettings = vi.fn(async (_model, _effort, _current, diagnostic) => {
+      diagnostic({ outcome: 'failed', failedPhase: phase, privateText: 'never log this' });
+      return false;
+    });
+    expect(await live.runtimeMessage({ type: 'clf-desktop-input', id: inputId, conversationId: null })).toEqual({ ok: false });
+    const failure = live.sent.find(item => item.type === 'desktop_input' && item.fail);
+    expect(failure?.detail).toBe('model-unconfirmed');
+    expect(failure?.error).not.toContain('never log this');
+    expect(failure?.error).not.toContain('unrecognized page text');
+    expect(failure?.error.includes(`[picker-stage=${phase}]`)).toBe(phase !== 'unrecognized page text');
+    expect(composerText(live.document)).toBe('');
+    expect(live.sent.some(item => item.type === 'desktop_input' && item.authorize)).toBe(false);
+  });
+
   it.each(['fresh', 'existing', 'unrequested', 'failed', 'skipped'])('forwards catalog evidence only with its owned fresh Send (%s)', async kind => {
     const fresh = kind !== 'existing';
     const models = [{ id: 'gpt-example', label: 'GPT Example', efforts: ['high'] }];
@@ -3715,6 +3754,32 @@ describe('desktop input delivery and helper ownership', () => {
       expect(live.sent.some(modelFailure)).toBe(true);
     }
   });
+
+  it.each(['drift', 'late-drift', 'denied', 'authorized'] as const)(
+    'holds an Instant worker at native Send for fresh model proof and a positive permit (%s)', async mode => {
+      const id = 'cmd-instant-proof';
+      const selection = vi.fn(async () => true);
+      const current = vi.fn(async () => mode !== 'drift' && mode !== 'late-drift');
+      if (mode === 'late-drift') current.mockResolvedValueOnce(true);
+      const sent = vi.fn();
+      live = await harness(`https://chatgpt.com/?clf=${id}`, {
+        redeem: () => ({ ok: true, command: { id, type: 'worker', text: 'Read the README.', agent: 'worker-1',
+          model: 'gpt-6', reasoningEffort: 'none', exactModel: true } }),
+        command_step: message => ({ ok: true, instantAuthorized: message.instantPermit === true && mode !== 'denied' })
+      }, document => {
+        let dom: any;
+        document.querySelector('[data-testid="send-button"]')!.addEventListener('click', sent);
+        Object.defineProperty(document.defaultView!, 'CLF_DOM', { configurable: true, get: () => dom,
+          set: value => { dom = value; dom.selectModelSettings = selection; dom.exactModelCurrent = current; } });
+      });
+      await vi.waitFor(() => expect(current).toHaveBeenCalledWith('gpt-6', 'none'), { timeout: 3000 });
+      await settle();
+      expect(live.sent.find(message => message.type === 'redeem')?.strictModelCapable).toBe(true);
+      expect(selection).toHaveBeenCalledWith('gpt-6', 'none', expect.any(Function), expect.any(Function), undefined, true);
+      expect(live.sent.filter(message => message.type === 'command_step' && message.instantPermit)).toHaveLength(mode === 'drift' ? 0 : 1);
+      expect(sent).toHaveBeenCalledTimes(mode === 'authorized' ? 1 : 0);
+    }
+  );
 
   // CodeRabbit on #1972: text the person typed while a wake's model was being chosen stays theirs.
   it('leaves a draft typed while a wake chose its model, and tries the wake again later', async () => {

@@ -739,7 +739,10 @@ describe('the settings sheet', () => {
   it('asks for a single compaction threshold', () => {
     const pane = document.querySelector('.view[data-view="settings"]')!;
     const numbers = [...pane.querySelectorAll('input[type="number"]')].map((input) => input.id);
-    expect(numbers).toEqual(['maWorkers', 'globalMaWorkers', 'autoCompactTokens']);
+    expect(numbers).toEqual(['maWorkers', 'globalMaWorkers', 'instantMaxWorkers', 'autoCompactTokens']);
+    const instant = document.getElementById('instantMaxWorkers') as HTMLInputElement;
+    expect([instant.min, instant.max, instant.step]).toEqual(['1', '8', '1']);
+    expect(instant.closest('[data-agents-page]')?.getAttribute('data-agents-page')).toBe('workers');
     const globalWorkers = document.getElementById('globalMaWorkers') as HTMLInputElement;
     expect([globalWorkers.min, globalWorkers.max, globalWorkers.step]).toEqual(['0', '64', '1']);
     const globalSetting = globalWorkers.closest('.setting')!;

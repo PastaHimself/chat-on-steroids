@@ -33,6 +33,7 @@ import { friendlyError } from '../src/main/mcp/kernel.js';
 import { serverInstructions } from '../src/main/mcp/instructions.js';
 import { SURFACE_LIST, surfaceDefinition, desktopToolNames, surfaceIsUseful, type SurfaceId } from '../src/main/mcp/surfaces.js';
 import {
+  appendEvent,
   createSession,
   initSessionStore,
   readRecentEvents,
@@ -4040,6 +4041,97 @@ describe('exec_command and write_stdin', () => {
 });
 
 describe('agent-maintained plans over MCP', () => {
+  // #2541: Some calls have host metadata but no transport request ID. Never use an
+  // active/last tab, a bare provider key or a previous turn as the plan's owner.
+  it('updates only the current, independently proven plan on a headerless call', async () => {
+    ctx.sessionTools = true;
+    const cfg = getConfig().multiAgent;
+    const old = cfg.allowUnattributedCalls;
+    const conversationId = 'plan-headerless-owner', requestId = 'plan-headerless-anchor', turnId = 'plan-headerless-turn';
+    const source = await createSession({ conversationId });
+    const other = await createSession({ conversationId: 'plan-other-tab' });
+    const send = async (step: string, headers: Record<string, string> = {}, subject = 'plan-test-user') =>
+      decode(await rawPost(endpoint.urls.core, JSON.stringify({ jsonrpc: '2.0', id: nextId++, method: 'tools/call', params: {
+        name: 'update_plan', arguments: { plan: [{ step, status: 'in_progress' }] },
+        _meta: { 'openai/session': 'plan-test-session', 'openai/subject': subject }
+      } }), headers)).result;
+    try {
+      cfg.allowUnattributedCalls = true;
+      expect((await send('No binding')).isError).toBe(true);
+      const { recordChatObservations } = await import('../src/main/session/recorder.js');
+      await recordChatObservations(conversationId, [
+        { kind: 'turn_start', time: Date.now(), turnId },
+        { kind: 'tool_evidence', time: Date.now(), turnId,
+          calls: [{ messageId: 'plan-proof', tool: 'update_plan', order: 0, answered: false, requestId }] }
+      ]);
+      expect((await send('Initial', { 'x-request-id': requestId })).isError).not.toBe(true);
+      const { getSession } = await import('../src/main/session/store.js');
+      const session = await getSession(source.id);
+      expect(session?.activeTurnId).toBe(turnId);
+      expect(session?.requestTurns?.[requestId]?.turnId).toBe(turnId);
+      const recovered = await send('Recovered');
+      expect(recovered.isError, JSON.stringify(recovered.content)).not.toBe(true);
+      expect((await readSessionPlan(source.id))?.plan[0]?.step).toBe('Recovered');
+      expect((await send('Other account', {}, 'different-user')).isError).toBe(true);
+      expect((await send('Header conflict', { 'x-openai-session': 'different-session' })).isError).toBe(true);
+      expect((await send('Malformed ID', { 'x-request-id': 'invalid id' })).isError).toBe(true);
+      const realNow = Date.now;
+      const expired = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + 180_000);
+      try { expect((await send('Stale proof')).isError).toBe(true); } finally { expired.mockRestore(); }
+      ctx.setupProfileId = 'different-setup';
+      try { expect((await send('Other profile')).isError).toBe(true); } finally { delete ctx.setupProfileId; }
+      cfg.allowUnattributedCalls = false;
+      expect((await send('Opt-out')).isError).toBe(true);
+      cfg.allowUnattributedCalls = true;
+      cfg.strictChatAllowlist = true;
+      expect((await send('Untrusted')).isError).toBe(true);
+      cfg.strictChatAllowlist = false;
+      await setChatBlocked(conversationId, true);
+      expect((await send('Blocked')).isError).toBe(true);
+      await setChatBlocked(conversationId, false);
+      await appendEvent(source.id, { time: Date.now(), kind: 'turn_end', source: 'extension', turnId, outcome: 'completed' });
+      await appendEvent(source.id, { time: Date.now(), kind: 'turn_start', source: 'extension', turnId: 'different-turn' });
+      expect((await send('Old turn')).isError).toBe(true);
+      expect(await rebindSession(source.id, conversationId, 'plan-new-chat')).toBe(true);
+      expect((await send('Retired')).isError).toBe(true);
+      expect((await readSessionPlan(source.id))?.plan[0]?.step).toBe('Recovered');
+      expect(await readSessionPlan(other.id)).toBeNull();
+    } finally {
+      cfg.allowUnattributedCalls = old;
+      cfg.strictChatAllowlist = false;
+      await setChatBlocked(conversationId, false);
+    }
+  });
+
+  it('rejects a headerless plan when two native owners have claimed one provider key', async () => {
+    ctx.sessionTools = true;
+    const cfg = getConfig().multiAgent;
+    const old = cfg.allowUnattributedCalls;
+    const { recordChatObservations } = await import('../src/main/session/recorder.js');
+    const send = async (step: string, headers: Record<string, string> = {}) =>
+      decode(await rawPost(endpoint.urls.core, JSON.stringify({ jsonrpc: '2.0', id: nextId++, method: 'tools/call', params: {
+        name: 'update_plan', arguments: { plan: [{ step, status: 'pending' }] },
+        _meta: { 'openai/session': 'plan-conflict-session', 'openai/subject': 'plan-conflict-user' }
+      } }), headers)).result;
+    try {
+      cfg.allowUnattributedCalls = true;
+      const sessions = new Map<string, string>();
+      for (const suffix of ['a', 'b']) {
+        const turnId = 'plan-conflict-turn-' + suffix, requestId = 'plan-conflict-request-' + suffix;
+        const { sessionId } = await recordChatObservations('plan-conflict-' + suffix, [
+          { kind: 'turn_start', time: Date.now(), turnId },
+          { kind: 'tool_evidence', time: Date.now(), turnId, calls: [
+            { messageId: 'message-' + suffix, tool: 'update_plan', order: 0, answered: false, requestId }
+          ] }
+        ]);
+        sessions.set(suffix, sessionId!);
+        expect((await send(suffix, { 'x-request-id': requestId })).isError).not.toBe(true);
+      }
+      expect((await send('Ambiguous')).isError).toBe(true);
+      for (const [step, id] of sessions) expect((await readSessionPlan(id))?.plan[0]?.step).toBe(step);
+    } finally { cfg.allowUnattributedCalls = old; }
+  });
+
   it('preserves Block enforcement after provider-session identity is recovered', async () => {
     ctx.sessionTools = true;
     const source = await createSession({ conversationId: 'blocked-provider-plan' });

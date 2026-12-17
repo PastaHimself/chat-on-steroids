@@ -1,0 +1,43 @@
+# Instant Mode
+
+Choose **Normal → Instant** in the regular composer, or type `/instant` with
+your idea. Type into the usual message box and use **Create plan**. The verified
+Instant model acts as the prime and splits the work into small tasks. No worker
+starts while you are drafting or reviewing.
+
+## Start the work
+
+- **Next scheduled message**, the task plan, and run controls stay in the
+  chat, alongside the composer. The app does not open a dialog or ask you
+  to pick another chat.
+- **Approve and start** uses the chat you are in. On the New Chat screen, the
+  same approval sends one brief setup message to open that chat in the selected
+  project. Workers wait for the exact native receipt. If receipt is uncertain,
+  no tasks start, and the same setup message is not resent.
+- **Schedule for later** sets the earliest worker start in the next 24 hours.
+  The desktop app and paired browser must be available. The first setup message
+  in New Chat is not delayed; there is no recurring schedule.
+- A dependent task waits until prerequisites pass. Some checks require your
+  approval. Automatic JSON checks validate the format, not the facts. The
+  prime can summarize finished results; its summary does not verify actions
+  or approve new work.
+
+## Settings
+
+- **Settings → Workers → Maximum Instant workers** controls the number of
+  simultaneous Instant workers. The default is two workers plus one prime.
+  Worker, chats-at-once and capacity limits still apply.
+- Enable **Sub-agents** under **Workspace → Permissions** and use the matching
+  desktop build and browser extension. Refresh the model list if it cannot
+  confirm Instant. The prime does not borrow the separate Goal & Loop helper
+  setting or fall back to a reasoning model.
+- Instant does not run in worker or helper chats, in app-wide read-only mode,
+  or with isolated worker worktrees.
+
+**Pause** holds new assignments. **Cancel** also blocks sends not yet authorized.
+An already authorized send can finish; cancelling does not undo work. The queue
+does not resend an assignment when delivery is uncertain.
+
+ChatGPT controls availability and routing. Selecting its Instant lane does not
+guarantee zero allowance use, lower cost, or faster delivery. Offline tests do
+not establish signed-in behavior on every ChatGPT layout.

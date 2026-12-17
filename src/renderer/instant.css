@@ -1,0 +1,42 @@
+/* Local Instant messages belong to the same scrolling transcript as provider replies. */
+.instant-inline { min-width: 0; display: grid; gap: 7px; padding: 10px 0; color: var(--ink); font-size: calc(15px * var(--text-scale, 1)); overflow-wrap: anywhere; }
+.instant-inline[hidden], .instant-inline [hidden] { display: none; }
+.instant-header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
+.instant-header strong, .instant-inline summary, #instantNextTitle, #instantPrimeTitle { color: var(--ink); }
+.instant-header strong { display: inline-flex; gap: 6px; align-items: center; }
+.instant-inline :is(p, ol) { margin: 0; }
+.instant-inline summary { width: fit-content; cursor: pointer; }
+.instant-inline summary:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; border-radius: 2px; }
+.instant-actions, .instant-time, .instant-review { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; }
+.instant-actions:has(> :not([hidden])) { padding-top: 2px; }
+.instant-actions:not(:has(> :not([hidden]))) { display: none; }
+.instant-time { margin: 5px 0; }
+.instant-time input { min-width: 0; max-width: 100%; }
+.instant-task-text, #instantMessage, #instantNextText, #instantPrimeText { white-space: pre-wrap; user-select: text; }
+#instantTasks { list-style: none; padding: 0 6px 0 0; margin-top: 5px;  }
+#instantTasks li { display: grid; gap: 3px; padding: 6px 0; border-top: 1px solid var(--edge); }
+#instantTasks li:first-child { padding-top: 0; border: 0; }
+#instantTasks li:last-child { padding-bottom: 0; }
+.instant-heading { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+.instant-heading span, #instantTasks small { color: var(--soft); font-size: calc(12px * var(--text-scale, 1)); }
+#instantTasks [data-state="blocked"] .instant-heading span { color: var(--red); }
+#instantTasks [data-state="passed"] .instant-heading span { color: var(--green); }
+.instant-report { padding: 7px 9px; background: var(--sunk); border-radius: var(--r-sm); }
+.instant-next, .instant-prime { border-inline-start: 2px solid var(--edge); padding-inline-start: 8px; }
+#instantNextText, #instantPrimeText { margin-top: 2px; }
+/* The normal-chat picker is not the model for this plan; leave its selection intact. */
+.composer:has(#composerSettings[data-mode="instant"]) :is(#modelMenu, #contextMeter) { display: none; }
+
+/* The absolute-positioned welcome headline can otherwise overlap a long New Chat plan. */
+.card.is-session:has(#instantPanel:not([hidden])) #timelineEmpty { visibility: hidden; }
+
+.instant-author, .instant-header { color: var(--soft); font-size: calc(12px * var(--text-scale, 1)); }
+.instant-local-message .msg { user-select: text; }
+
+.instant-local-message .msg { overflow-wrap: anywhere; }
+.instant-answer-paragraph { white-space: pre-wrap; margin: .55em 0; }
+.instant-answer-heading { margin: .9em 0 .35em; }
+.instant-answer-list { padding-inline-start: 1.4em; margin: .45em 0 .75em; }
+.instant-answer-list > li + li { margin-top: .25em; }
+.instant-answer-table { border-collapse: collapse; margin: .7em 0; }
+.instant-answer-table th, .instant-answer-table td { border: 1px solid currentColor; padding: .3em .55em; text-align: start; }

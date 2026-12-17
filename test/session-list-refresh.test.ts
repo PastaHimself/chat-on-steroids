@@ -1301,3 +1301,96 @@ it('discards pending in-memory notification and detail timers on simulated resta
   await vi.waitFor(() => expect(restarted.w.document.getElementById('timeline')?.textContent).toContain('Persisted after crash'), { timeout: 1200 });
   expect(newReads.length).toBeGreaterThanOrEqual(1);
 });
+
+it('opens Instant from Normal on a blank composer without sending or clearing either draft', async () => {
+  const html = await fs.readFile(path.join(process.cwd(), 'src', 'renderer', 'index.html'), 'utf8');
+  dom = new JSDOM(html, { url: 'https://local.test/', pretendToBeVisual: true });
+  const w = dom.window;
+  Object.assign(globalThis, {
+    window: w, document: w.document, Event: w.Event, HTMLElement: w.HTMLElement, Element: w.Element,
+    Node: w.Node, DocumentFragment: w.DocumentFragment, HTMLInputElement: w.HTMLInputElement,
+    HTMLSelectElement: w.HTMLSelectElement, HTMLTextAreaElement: w.HTMLTextAreaElement, HTMLButtonElement: w.HTMLButtonElement
+  });
+  w.HTMLElement.prototype.scrollIntoView = () => {};
+  const main = summary('instant-main', 20_000, 1);
+  const unsent = { ...summary('instant-unsent', 20_001, 0), conversationId: null };
+  const ok = (data: unknown) => Promise.resolve({ ok: true as const, data });
+  const sendInput = vi.fn(() => ok(null)), instantPlan = vi.fn(() => ok({
+    planId: 'plan-id', workerModel: 'Instant', tasks: [{ id: 't1', task: 'Check the title', verify: 'Cite it', dependsOn: [] }]
+  })), instantStatus = vi.fn((): Promise<{ok: true; data: unknown}> => ok(null));
+  const instantHistory = vi.fn(() => ok([]));
+  let notifyInstant: (id: string) => void = () => {};
+  const instantStart = vi.fn(() => ok({ sessionId: main.id, projectId: null, runId: 'approved', status: 'running',
+    notBefore: 0, primeReviewed: true, maxWorkers: 2, tasks: [{ id: 't1', task: 'Check the title', verify: 'Cite it', dependsOn: [], status: 'pending' }] }));
+  const api = new Proxy({
+    sendInput, instantPlan, instantStatus, instantHistory, instantStart,
+    onInstantChange: (listener: (id: string) => void) => { notifyInstant = listener; return () => {}; },
+    listSessions: () => ok({ sessions: [unsent, main], activeId: main.id, pressure: [], total: 2, nextCursor: null }),
+    getSession: () => ok({ summary: main, events: [], total: 0 }),
+    listInputs: () => ok([])
+  }, { get(target, prop) { return prop in target ? Reflect.get(target, prop) : () => ok(null); } });
+  Object.defineProperty(w, 'api', { value: api, configurable: true });
+
+  const chat = await import('../src/renderer/chat.js');
+  chat.initChat({ save: async () => true, state: () => ({ config: {
+    ui: { developerMode: true }, multiAgent: { enabled: true, maxWorkers: 2 },
+    sessions: { record: true, limitTokens: 533000 }, compaction: { auto: false }
+  } }) as any });
+  chat.chatVisible(true);
+  await vi.waitFor(() => expect(w.document.querySelector('[data-id="instant-main"]')).not.toBeNull());
+  const $ = <T extends HTMLElement>(id: string) => w.document.getElementById(id) as T;
+  const input = $<HTMLTextAreaElement>('chatInput');
+  input.value = 'Draft from New Chat';
+  input.dispatchEvent(new w.Event('input', { bubbles: true }));
+  w.document.querySelector<HTMLElement>('#composerSettings > summary')!.click();
+  $<HTMLButtonElement>('composerInstant').click();
+  expect($('instantPanel').hidden).toBe(false);
+  expect($('instantPanel').closest('#composerDock')).toBeNull();
+  expect($('instantPanel').closest('#timelineContent')).not.toBeNull();
+  expect($('instantPanel').closest('dialog')).toBeNull();
+  expect($('instantChatTarget')).toBeNull();
+  expect($('composerModeLabel').textContent).toBe('Instant');
+  expect(input.value).toBe('Draft from New Chat');
+  expect(instantPlan).not.toHaveBeenCalled();
+  expect(sendInput).not.toHaveBeenCalled();
+
+  $('composer').dispatchEvent(new w.Event('submit', { bubbles: true, cancelable: true }));
+  await vi.waitFor(() => expect($('instantNextText').textContent).toBe('Check the title'));
+  expect(instantPlan).toHaveBeenCalledWith({ idea: 'Draft from New Chat', sessionId: null, projectId: null, concurrency: 2 });
+  expect($<HTMLButtonElement>('instantStart').disabled).toBe(false);
+  expect($('instantSetupNote').hidden).toBe(false);
+  expect(instantStatus).not.toHaveBeenCalled();
+  expect(input.value).toBe('Draft from New Chat');
+
+  (w.document.querySelector('[data-id="instant-main"]') as HTMLElement).click();
+  input.value = 'Draft already in the main chat';
+  input.dispatchEvent(new w.Event('input', { bubbles: true }));
+  $<HTMLButtonElement>('composerInstant').click();
+  expect($('instantNext').hidden).toBe(true);
+  expect(input.value).toBe('Draft already in the main chat');
+  expect(instantStatus).toHaveBeenCalledWith(main.id);
+  await vi.waitFor(() => expect($<HTMLButtonElement>('chatSend').disabled).toBe(false));
+  $('composer').dispatchEvent(new w.Event('submit', { bubbles: true, cancelable: true }));
+  await vi.waitFor(() => expect(instantPlan).toHaveBeenLastCalledWith({
+    idea: 'Draft already in the main chat', sessionId: main.id, projectId: null, concurrency: 2
+  }));
+  expect($('instantSetupNote').hidden).toBe(true);
+  await vi.waitFor(() => {
+    expect($('instantStart').hidden).toBe(false);
+    expect($<HTMLButtonElement>('instantStart').disabled).toBe(false);
+  }, { timeout: 5000 });
+  $('instantStart').click();
+  await vi.waitFor(() => expect(instantStart).toHaveBeenCalledOnce());
+  await vi.waitFor(() => expect({ transcript: $('timeline').textContent, phase: $('instantStatus').textContent,
+    error: $('instantError').textContent }).toMatchObject({ transcript: expect.stringContaining('Check the title') }), { timeout: 5000 });
+  const finished = { sessionId: main.id, projectId: null, runId: 'approved', status: 'completed', notBefore: 0,
+    primeReviewed: true, maxWorkers: 2, tasks: [{ id: 't1', task: 'Check the title', verify: 'Cite it', dependsOn: [], status: 'passed' }],
+    primeReviewState: 'complete', primeSummary: '<img src=x> A verified answer.' };
+  instantStatus.mockImplementation(() => ok(finished));
+  instantHistory.mockImplementation(() => ok([finished]));
+  notifyInstant(main.id);
+  await vi.waitFor(() => expect(w.document.querySelector('#timeline [data-timeline-key="instant:approved:result"] .said .msg')?.textContent).toBe(finished.primeSummary));
+  expect(w.document.querySelector('#timeline .instant-local-message img')).toBeNull();
+  expect($('instantPanel').hidden).toBe(true);
+  expect(sendInput).not.toHaveBeenCalled();
+});

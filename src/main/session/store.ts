@@ -4001,7 +4001,7 @@ export async function inspectSessionPlan(id: string): Promise<{ plan: AgentPlan 
 
 export async function updateSessionPlan(
   id: string, conversationId: string, input: AgentPlanUpdate, startedAt: number,
-  recovery?: { storedAt: number }
+  recovery?: { storedAt: number } | { stillAllowed: (session: SessionSummary) => boolean }
 ): Promise<boolean> {
   const plan = agentPlanSchema.parse({ ...agentPlanUpdateSchema.parse(input), updatedAt: startedAt });
   const bytes = JSON.stringify(plan);
@@ -4012,16 +4012,19 @@ export async function updateSessionPlan(
     // B's plan after Compact & Resume, even if A was current when the tool started.
     if (entry.summary.conversationId !== conversationId) {
       const retiredAt = entry.summary.retiredChatAt?.[conversationId];
-      if (!recovery || !entry.summary.conversationId || !entry.summary.chatIds.includes(conversationId) ||
+      if (!recovery || !('storedAt' in recovery) || !entry.summary.conversationId || !entry.summary.chatIds.includes(conversationId) ||
         typeof retiredAt !== 'number' || !Number.isFinite(recovery.storedAt) || recovery.storedAt < 0 ||
         Math.max(startedAt, recovery.storedAt) >= retiredAt) return false;
     }
+    const check = recovery && 'stillAllowed' in recovery ? recovery.stillAllowed : null;
+    if (check && !check(entry.summary)) return false;
     const previous = await readPlanFile(id);
     if (previous && previous.updatedAt > startedAt) return false;
     const target = path.join(sessionDir(id), 'plan.json');
     const temporary = `${target}.${randomUUID()}.tmp`;
     try {
       await fs.writeFile(temporary, bytes, 'utf8');
+      if (check && !check(entry.summary)) return false;
       await fs.rename(temporary, target);
     } finally {
       await fs.rm(temporary, { force: true }).catch(() => undefined);

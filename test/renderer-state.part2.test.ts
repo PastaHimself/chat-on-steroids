@@ -94,6 +94,20 @@ it('saves and restores the Code checkpoints switch on the Workspace page, and fi
   expect(found.find(entry => entry.target.contains(toggle))?.tab).toBe('home');
 });
 
+it('saves the separate Instant worker limit and shows the latest settings', async () => {
+  const mounted = await mountChat();
+  const w = mounted.window;
+  const instant = w.document.getElementById('instantMaxWorkers') as HTMLInputElement;
+  expect(instant.value).toBe('2');
+  instant.value = '5';
+  instant.dispatchEvent(new w.Event('change', { bubbles: true }));
+  await waitFor(() => expect(mounted.calls).toHaveLength(1));
+  expect(mounted.calls[0].multiAgent).toMatchObject({ instantMaxWorkers: 5, maxWorkers: 2, globalMaxWorkers: 0 });
+  const { config } = mounted.state;
+  mounted.push({ ...mounted.state, config: { ...config, multiAgent: { ...config.multiAgent, instantMaxWorkers: 1 } } });
+  expect(instant.value).toBe('1');
+});
+
 it('saves and restores the global worker admission cap from Settings', async () => {
   const mounted = await mountChat();
   const w = mounted.window;

@@ -55,11 +55,13 @@ The limit shown in the line is the one in force for that call. Keeping the chat 
 
 **What you see:** a plan update is refused with that text and "No plan was changed" (issue [#2541](https://github.com/totec448-spec/chat-on-steroids/issues/2541)).
 
-**What it means:** the app accepts `update_plan` in exactly two cases: the call carries an exact chat identity, or **Allow unattributed calls** is on and the call carries a request ID. The switch is **Allow unattributed calls**, in Settings → Agents → Tools & access → Chat access. With the switch on but no request ID, the app has nothing to attach the plan to and refuses it. Some other tools do not need an owner for their result (with the switch on, `exec` can run unattributed), so they can work while `update_plan` is refused.
+**What it means:** the plan needs a verified owner. Normal calls carry an exact chat identity or, with **Allow unattributed calls** enabled, a request ID. This setting lives under Settings → Agents → Tools & access → Chat access. Other tools such as `exec` may work without a plan owner.
+
+**This fork:** If the request ID is absent, a plan update can still succeed with that switch on if an earlier call in the same active turn already proved the exact chat. The same Setup profile, connector, provider session and subject must match one native browser proof no more than two minutes old. This exception is limited to plan updates in ordinary chats. It does not grant tool permissions, attach activity to a guessed tab or change strict allowlisting. If no call in the turn supplies proof, the plan stays unchanged.
 
 **What to check, in newer builds:** every `update_plan` call (and every `agents` call) writes a line that starts `MCP update_plan identity diagnostic:` or `MCP agents identity diagnostic:` (by tool) and says only whether `request_id`, `openai_session`, `openai_subject` and `provider_key` were present. `request_id=missing` with `openai_session=present` is the "provider session" mode: ChatGPT sent an opaque session value but not the chat or request ID, and the app does not treat that value as a chat. Send the line of the refused call.
 
-No setting is documented that works around a missing request ID. The app does not guess the chat from the active tab, because a plan could land in the wrong one.
+If every call lacks a usable request ID, a provider session alone is insufficient. Keep the companion connected and check the presence-only diagnostic for the specific failure.
 
 ## The extension is not connected, or is out of date
 

@@ -6,6 +6,7 @@
     <link rel="stylesheet" href="./icons.css" />
     <link rel="stylesheet" href="./styles.css" />
     <link rel="stylesheet" href="./scheduled.css" />
+    <link rel="stylesheet" href="./instant.css" />
     <link rel="stylesheet" href="./settings.css" />
     <link rel="stylesheet" href="./dictation.css" />
   </head>
@@ -1078,6 +1079,38 @@
                 <div class="seg" id="chatAgentFilter" hidden></div>
                 <div id="timeline"></div>
                 <div id="inputQueue" class="input-queue" aria-live="polite"></div>
+                <section id="instantPanel" class="ev ev-assistant_message instant-inline" aria-labelledby="instantTitle" hidden>
+      <header class="instant-header"><strong id="instantTitle"><i class="ico ph ph-lightning" aria-hidden="true"></i> <span>Instant Prime</span></strong><span id="instantStatus" role="status"></span></header>
+      <p id="instantDraft" hidden>Describe the task in the message box, then send it to create a plan.</p>
+      <p id="instantMessage" dir="auto" hidden></p>
+      <section id="instantNext" class="instant-next" aria-labelledby="instantNextTitle" hidden>
+        <strong id="instantNextTitle">Next scheduled message</strong>
+        <p id="instantNextText" dir="auto"></p>
+        <small id="instantNextTime"></small>
+      </section>
+      <details id="instantSchedule" hidden><summary>Schedule for later</summary>
+        <label class="instant-time" for="instantWhen"><span>Earliest start</span><input id="instantWhen" type="datetime-local" /></label>
+        <small class="schedule-note" id="instantZone"></small>
+      </details>
+      <p id="instantSetupNote" hidden>Approval opens this chat with one setup message now. The scheduled time applies to worker tasks.</p>
+      <p id="instantError" class="plugin-error" role="alert" hidden></p>
+      <div class="instant-actions">
+        <button id="instantRetry" type="button" class="btn" hidden>Retry</button>
+        <button id="instantBack" type="button" class="btn" hidden>Edit</button>
+        <button id="instantCancel" type="button" class="btn" hidden>Cancel</button>
+        <button id="instantPause" type="button" class="btn" hidden>Pause</button>
+        <button id="instantStart" type="button" class="btn btn-solid" hidden>Start</button>
+        <button id="instantNew" type="button" class="btn" hidden>New plan</button>
+      </div>
+      <details id="instantPlanDetails" hidden><summary>Task plan</summary>
+        <p id="instantReviewNote" hidden>Prime checks each worker report before the next task starts.</p>
+        <ol id="instantTasks" hidden></ol>
+      </details>
+      <section id="instantPrime" class="instant-prime" aria-labelledby="instantPrimeTitle" hidden>
+        <strong id="instantPrimeTitle">Prime answer</strong>
+        <p id="instantPrimeText" dir="auto"></p>
+      </section>
+    </section>
                 <p class="empty" id="timelineEmpty">
                   <svg class="ico welcome-mark" viewBox="0 0 24 24"><use href="#i-mark" /></svg><span>What would you like to build?</span>
                 </p>
@@ -1344,6 +1377,14 @@
                     <input id="globalMaWorkers" aria-labelledby="globalMaWorkersTitle" class="num" type="number" min="0" max="64" step="1" />
                   </div>
 
+                  <div class="setting">
+                    <span class="setting-text">
+                      <b id="instantMaxWorkersTitle">Maximum Instant workers</b>
+                      <em>How many Instant workers can run at once across all chats. Lower chat and worker limits still apply.</em>
+                    </span>
+                    <input id="instantMaxWorkers" aria-labelledby="instantMaxWorkersTitle" class="num" type="number" min="1" max="8" step="1" />
+                  </div>
+
                   <label class="setting">
                     <span class="setting-text">
                       <b>Recover other chats’ tabs</b>
@@ -1550,11 +1591,14 @@
                   <details class="composer-menu" id="composerSettings">
                     <summary title="Chat mode"><i id="composerModeIcon" class="ico ph ph-chat-circle" aria-hidden="true"></i><span id="composerModeLabel">Normal</span><svg class="disclosure-chevron dropdown-chevron picker-chevron" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M6 3.5 10.5 8 6 12.5"></path></svg></summary>
                     <div class="composer-popover">
-                      <div class="automation-switch" id="automationSwitch" role="radiogroup" aria-label="Chat mode">
+                      <div class="automation-switch" id="automationSwitch">
+                        <div class="mode-radio-group" role="radiogroup" aria-label="Chat mode">
                         <button type="button" role="radio" aria-checked="true" data-mode="off"><i class="ico ph ph-chat-circle" aria-hidden="true"></i><span class="mode-copy"><span>Normal</span><small>One request, without automatic continuation.</small></span><i class="ico ph ph-check mode-check" aria-hidden="true"></i></button>
                         <div class="mode-option"><button type="button" role="radio" aria-checked="false" data-mode="goal"><i class="ico ph ph-target" aria-hidden="true"></i><span class="mode-copy"><span>Goal</span><small>Continue until this objective is satisfied.</small></span><i class="ico ph ph-check mode-check" aria-hidden="true"></i></button><button type="button" class="mode-edit" data-edit-mode="goal" data-keep-menu="true" aria-label="Edit task" title="Edit task"><i class="ico ph ph-pencil-simple" aria-hidden="true"></i></button></div>
                         <div class="mode-option"><button type="button" role="radio" aria-checked="false" data-mode="loop"><i class="ico ph ph-arrows-clockwise" aria-hidden="true"></i><span class="mode-copy"><span>Loop</span><small>Keep working within the brief until paused.</small></span><i class="ico ph ph-check mode-check" aria-hidden="true"></i></button><button type="button" class="mode-edit" data-edit-mode="loop" data-keep-menu="true" aria-label="Edit task" title="Edit task"><i class="ico ph ph-pencil-simple" aria-hidden="true"></i></button></div>
-                        </div><select hidden id="chatAutomation" aria-label="Chat automation"><option value="off">Off</option><option value="goal">Goal</option><option value="loop">Loop</option></select>
+                        <button id="composerInstant" type="button" role="radio" aria-checked="false"><i class="ico ph ph-lightning" aria-hidden="true"></i><span class="mode-copy"><span>Instant</span><small>Plan a task and hand it to Instant workers.</small></span><i class="ico ph ph-check mode-check" aria-hidden="true"></i></button>
+                        </div>
+                      </div><select hidden id="chatAutomation" aria-label="Chat automation"><option value="off">Off</option><option value="goal">Goal</option><option value="loop">Loop</option></select>
                       <label id="loopDeliveryRow" hidden>When to continue<select id="loopDelivery"><option value="finish">Session Finish only</option><option value="after-turn">Also after the turn</option></select></label>
               <div id="sessionControls" hidden>
                 <div class="session-controls-menu">

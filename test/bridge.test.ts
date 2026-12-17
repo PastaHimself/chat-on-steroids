@@ -7795,6 +7795,70 @@ describe('delivering a bootstrap', () => {
     }
   });
 
+  it.each(['stale', 'no-controller', 'wrong-project', 'cancelled', 'authorized'] as const)(
+    'only releases an Instant worker to a capable page with a current permit (%s)', async mode => {
+      const { setInstantSendAuthority } = await import('../src/main/instant-authority.js');
+      await pair();
+      const grant = vi.fn(async (_id: string, _run: string, _worker: string, phase: string) =>
+        phase === 'redeem' || mode === 'authorized');
+      if (mode !== 'no-controller') setInstantSendAuthority(grant);
+      try {
+        const conversationId = randomUUID();
+        const { id: sessionId } = await createSession({ conversationId });
+        const { runId } = spawn({ caller: { conversationId }, workers: [{
+          task: 'Review the fixture', instant: { mode: 'json-object', assignmentId: 'approved:review', sessionId,
+            projectId: mode === 'wrong-project' ? 'stale-project' : null },
+          model: 'gpt-6', reasoning_effort: 'none'
+        }] });
+        await waitForOpened(1, 5_000);
+        const id = new URL(opened[0]!).searchParams.get('clf')!;
+        const body = { id, client: 'instant-page', ...(mode !== 'stale' ? { strictModelCapable: true } : {}) };
+        const redeemed = await request('POST', '/commands/redeem', { body });
+        if (mode === 'stale' || mode === 'no-controller') {
+          expect(redeemed.status).toBe(409);
+          expect(redeemed.body).toEqual({ error: 'instant_model_unverified' });
+          expect(grant).not.toHaveBeenCalled();
+          return;
+        }
+        if (mode === 'wrong-project') {
+          expect(redeemed.status).toBe(409);
+          expect(redeemed.body).toEqual({ error: 'instant_project_changed' });
+          return;
+        }
+        expect(redeemed.body).toMatchObject({ command: {
+          type: 'worker', model: 'gpt-6', reasoningEffort: 'none', exactModel: true
+        } });
+        expect(grant).toHaveBeenCalledWith('approved:review', runId, 'worker-1', 'redeem');
+        const step = { id, client: 'instant-page', step: 'sending', instantPermit: true };
+        expect((await request('POST', '/commands/step', { body: { ...step, client: 'other-tab' } })).body).toMatchObject({ ok: false });
+        expect(grant).toHaveBeenCalledTimes(1);
+        const sent = await request('POST', '/commands/step', { body: step });
+        expect(grant).toHaveBeenCalledWith('approved:review', runId, 'worker-1', 'send');
+        expect(sent.body).toMatchObject({ ok: mode === 'authorized', instantAuthorized: mode === 'authorized' });
+        if (mode === 'authorized') {
+          expect(redeemed.body.command.text).toContain('final assistant reply');
+          expect(redeemed.body.command.text).not.toContain('action=finish');
+          const workerChat = randomUUID();
+          const ack = await request('POST', '/commands/ack', { body: {
+            id, client: 'instant-page', agent: 'worker-1', status: 'sent', conversationId: workerChat
+          } });
+          expect(ack.status).toBe(200);
+          const now = Date.now(), turnId = 'instant-worker-settled';
+          const text = 'RESULT: INSTANT_DONE approved:review\nCHANGES: {"answer":"reviewed"}\nVALIDATION: Confirmed fixture\nBLOCKERS: none';
+          const body = { conversationId: workerChat, events: [
+            { kind: 'turn_start', time: now, turnId },
+            { kind: 'assistant_message', time: now + 1, turnId, messageId: 'instant-final', text, final: true },
+            { kind: 'turn_end', time: now + 2, turnId, outcome: 'completed' }
+          ] };
+          expect((await request('POST', '/events', { body })).status).toBe(200);
+          expect((await request('POST', '/events', { body })).status).toBe(200);
+          expect(swarmStateForCaller({ conversationId }).agents.find(worker => worker.id === 'worker-1'))
+            .toMatchObject({ state: 'sleeping', result: text });
+        }
+      } finally { setInstantSendAuthority(null); }
+    }
+  );
+
   it('names a worker chat after the agent and the task it was given', async () => {
     await pair();
     spawn({ workers: [{ task: 'Rewrite the recorder fixture' }], caller: { conversationId: PRIME_CHAT } });

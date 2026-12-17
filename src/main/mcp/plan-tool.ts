@@ -1,11 +1,38 @@
 import { currentCaller, currentCall } from './call-context.js';
-import { fail, failIdentity, guard, ok, type SurfaceRegistrar } from './kernel.js';
+import { allowsAnchoredPlan, fail, failIdentity, guard, ok, type SurfaceRegistrar } from './kernel.js';
 import { toolDeclaration } from './tool-declarations.js';
-import { updateSessionPlan } from '../session/store.js';
+import { findSessionByConversation, updateSessionPlan } from '../session/store.js';
 import { attachRequestPlan, updateRequestPlan } from '../session/request-plans.js';
-import { requestCorrelation } from '../session/correlation.js';
+import { inboundPlanAnchor } from './inbound.js';
+import { recordedRequestTurn } from '../../shared/chronology.js';
+import { providerSessionOwner, requestCorrelation } from '../session/correlation.js';
 import { getConfig } from '../config.js';
-import { agentPlanUpdateSchema } from '../../shared/agent-plan.js';
+import { agentPlanUpdateSchema, type AgentPlanUpdate } from '../../shared/agent-plan.js';
+
+// A key alone is not a conversation. Require a native request already recorded
+// in this very turn, with a short upper bound even if a stale turn never closed.
+// This never promotes a headerless call to a request or attributes its transcript.
+const MAX_PLAN_PROOF_AGE_MS = 2 * 60_000;
+
+async function updateAnchoredPlan(key: string, update: AgentPlanUpdate, startedAt: number): Promise<boolean> {
+  const anchor = inboundPlanAnchor();
+  const owner = providerSessionOwner(key);
+  if (!anchor || !owner || owner.requestId !== anchor.requestId || !allowsAnchoredPlan(owner.conversationId)) return false;
+  const { sessionId, conversationId, requestId } = owner;
+  const session = await findSessionByConversation(conversationId, { requireUnique: true });
+  if (session?.id !== sessionId || !session.activeTurnId) return false;
+  const turnId = session.activeTurnId;
+  return updateSessionPlan(sessionId, conversationId, update, startedAt, {
+    stillAllowed: live => {
+      const proof = providerSessionOwner(key);
+      return proof?.requestId === requestId && proof.sessionId === sessionId && proof.conversationId === conversationId &&
+        proof.observedAt <= startedAt && Date.now() - proof.observedAt <= MAX_PLAN_PROOF_AGE_MS &&
+        live.origin?.kind !== 'worker' && live.origin?.kind !== 'helper' && live.activeTurnId === turnId &&
+        recordedRequestTurn(live.requestTurns, requestId, conversationId)?.turnId === turnId &&
+        anchor.recordingActive() && allowsAnchoredPlan(conversationId);
+    }
+  });
+}
 
 /**
  * Adapted from OpenAI Codex's update_plan (Apache-2.0), revision
@@ -27,6 +54,8 @@ export function registerPlanTool(reg: SurfaceRegistrar): void {
       return accepted ? ok('Plan updated') : fail('This plan update is stale or its chat was replaced. The current plan was preserved.');
     }
     const allowUnattributed = currentCall()?.allowUnattributed ?? getConfig().multiAgent.allowUnattributedCalls;
+    if (allowUnattributed && !caller.requestId && !caller.conversationId && caller.providerSessionKey &&
+        await updateAnchoredPlan(caller.providerSessionKey, update, startedAt)) return ok('Plan updated');
     if (!allowUnattributed || !caller.requestId) {
       return failIdentity('Exact chat identity or an allowed request-scoped caller is required to update a plan. No plan was changed.');
     }

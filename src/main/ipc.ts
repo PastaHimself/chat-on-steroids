@@ -1,3 +1,5 @@
+import { instantController, onInstantChange, requestInstantCapacityPump, requestInstantPump, startInstantRuntime } from './instant-runtime.js';
+import { instantControlRequestSchema, instantDraftRequestSchema, instantStartRequestSchema } from './instant-controller.js';
 import { appBrand } from './app-brand.js';
 import { conversationIdFromChatUrl } from '../shared/chat-url.js';
 import { registerAgentOutputIpc } from './agent-output-ipc.js';
@@ -81,6 +83,8 @@ import { z } from 'zod';
 import {
   CAPABILITIES,
   browserExtensionRequired,
+  DEFAULT_INSTANT_MAX_WORKERS,
+  instantWorkerLimit,
   CHAT_BROWSERS,
   GOAL_MODES,
   GOAL_PROVIDERS,
@@ -349,6 +353,7 @@ const settingsPatch = z.object({
     defaultModel: z.string().max(80).optional(),
     defaultReasoning: z.enum(['', ...REASONING_EFFORTS]).optional(),
     maxWorkers: z.number().int().min(1).max(8),
+    instantMaxWorkers: z.number().int().min(1).max(8).optional(),
     globalMaxWorkers: z.number().int().min(0).max(64).optional(),
     chatsAtOnce: z.number().int().min(0).max(10).optional(),
     allowUnattributedCalls: z.boolean(),
@@ -624,6 +629,9 @@ function mergeSettings(current: Config, base: SettingsSnapshot, wanted: Settings
       defaultReasoning: pick(current.multiAgent.defaultReasoning, base.multiAgent.defaultReasoning, wanted.multiAgent.defaultReasoning),
       enabled: pick(current.multiAgent.enabled, base.multiAgent.enabled, wanted.multiAgent.enabled),
       maxWorkers: pick(current.multiAgent.maxWorkers, base.multiAgent.maxWorkers, wanted.multiAgent.maxWorkers),
+      instantMaxWorkers: wanted.multiAgent.instantMaxWorkers === undefined ? current.multiAgent.instantMaxWorkers :
+        pick(current.multiAgent.instantMaxWorkers, base.multiAgent.instantMaxWorkers ?? DEFAULT_INSTANT_MAX_WORKERS,
+          wanted.multiAgent.instantMaxWorkers),
       globalMaxWorkers: pick(
         current.multiAgent.globalMaxWorkers ?? 0,
         base.multiAgent.globalMaxWorkers ?? 0,
@@ -847,6 +855,26 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   registerWorkspaceTerminalIpc(getWindow);
   registerAgentOutputIpc(getWindow);
   registerDictationIpc(getWindow);
+  handle('instant:plan', async payload => instantController.draft(instantDraftRequestSchema.parse(payload)));
+  handle('instant:start', async payload => {
+    const run = await instantController.start(instantStartRequestSchema.parse(payload));
+    requestInstantPump();
+    return run;
+  });
+  handle('instant:status', async payload => instantController.status(z.string().min(1).max(128).parse(payload)));
+  handle('instant:history', async payload => instantController.history(z.string().min(1).max(128).parse(payload)));
+  handle('instant:control', async payload => {
+    const run = await instantController.control(instantControlRequestSchema.parse(payload));
+    requestInstantPump();
+    return run;
+  });
+  onInstantChange(sessionId => {
+    const target = getWindow();
+    if (!target || target.isDestroyed() || target.webContents.isDestroyed()) return;
+    target.webContents.send('instant:changed', sessionId);
+  });
+  startInstantRuntime();
+
   // The renderer owns the live draft references; the outbox owns admitted input.
   // Look up the latest draft references at prune time, including after a native picker or SFTP wait.
   const draftAttachments = new WeakMap<IpcMainInvokeEvent['sender'], Set<string>>();
@@ -1001,6 +1029,11 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
         if ((previous.ui.showTrayIcon !== false) !== (published.ui.showTrayIcon !== false)) syncTrayVisibility?.();
       }
     }, publishBridgePortChange);
+    // A higher limit can immediately release a queued Instant step without waiting for another chat event.
+    if (before.multiAgent.instantMaxWorkers !== next.multiAgent.instantMaxWorkers ||
+        instantWorkerLimit(before.multiAgent) !== instantWorkerLimit(next.multiAgent) ||
+        before.multiAgent.globalMaxWorkers !== next.multiAgent.globalMaxWorkers ||
+        before.multiAgent.chatsAtOnce !== next.multiAgent.chatsAtOnce) requestInstantCapacityPump();
     // Renderer palette changes are immediate, so keep OS/Electron-owned chrome in lock-step too.
     // Without this, selecting Dark on macOS left the title bar, menus and file picker in the
     // system theme until restart (and startup still defaulted to system before index.ts applies it).
@@ -3029,6 +3062,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
       return getConfig().sessions.record ? recordDeliveredInput(entry, anchorCommitted) : true;
     },
     prepareText: async (entry, limits, authored) => {
+      if (entry.instantOpening) return entry.text;
       const control = entry.conversationId ? goalSwitchFor(entry.conversationId) : getConfig().goal;
       const mode = entry.automation ?? (control.enabled ? control.mode : 'off');
       const text = mode === 'goal' && goalBackendFor('goal') === 'templates' && !entry.text.includes(GOAL_MARKER_INSTRUCTION)
