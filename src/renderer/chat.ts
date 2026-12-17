@@ -131,8 +131,7 @@ import { initFeedbackDialog } from './feedback-dialog.js';
 import { createChatgptProjectPicker } from './chatgpt-project-picker.js';
 import { openRelatedFolders } from './related-folders-dialog.js';
 import { initScheduleDialog } from './schedule-dialog.js';
-import { initInstantDialog } from './instant-dialog.js';
-import { instantMainChat } from './instant-chat-picker.js';
+import { initInstantInline, instantMainChat } from './instant-inline.js';
 import { nextRunAfter, sameLocalDay, type ScheduleRepeat } from '../shared/schedule.js';
 import { localToolDetail, localToolMetric, localToolTitle } from './tool-titles.js';
 
@@ -196,7 +195,7 @@ let activeId: string | null = null;
 let selectedId: string | null = null;
 /** #1826: the chat's schedule dialog, opened from its ⋯ menu and its schedule line. */
 let scheduleDialog: { open(sessionId: string, draft: string): Promise<void> } | null = null;
-let instantDialog: ReturnType<typeof initInstantDialog> | null = null;
+let instantInline: ReturnType<typeof initInstantInline> | null = null;
 let newChatSelected = true;
 let selectedProjectId: string | null = null;
 /** Branch in new chat (#482): the reply the new chat being written will branch from, if any. */
@@ -1543,41 +1542,53 @@ async function triggerCompaction(focus?: string): Promise<boolean> {
   }
 }
 
-/** /instant owns text only. Keep the source draft until main accepts this exact plan. */
-function openInstant(idea: string): void {
+/** Instant is a composer mode, not a second draft or a way to redirect a plan. */
+function instantPlainDraft(): boolean {
+  const input = $<HTMLTextAreaElement>('chatInput');
+  return !editingQuestion && !taskPlans.has(draftKey()) && !imageDrafts.get(draftKey())?.length &&
+    authoredComposerText() === input.value && !newChatBranch && !pendingNewInput;
+}
+
+function armInstant(): boolean {
   const chat = openChatSummary();
-  if (chat && !instantMainChat(chat)) { toast(t('Open an existing main chat to use Instant.')); return; }
-  const input = $<HTMLTextAreaElement>('chatInput'), source = input.value, owner = composerDraftOwner();
-  if (editingQuestion || taskPlans.has(owner.key) || imageDrafts.get(owner.key)?.length || authoredComposerText() !== source) {
-    toast(t('Instant needs a plain text draft without attachments, skills, plans or message edits.')); return;
+  if (selectedId !== null ? !chat || !instantMainChat(chat) : !newChatSelected) {
+    toast(t('Open an existing main chat to use Instant.')); return false;
+  }
+  if (!instantPlainDraft()) {
+    toast(t('Instant needs a plain text draft without attachments, skills, plans or message edits.')); return false;
   }
   skillPicker?.close();
-  if (!chat) {
-    const selection = selectionGeneration;
-    const project = selectedProjectId;
-    instantDialog?.open(null, project, {
-      idea: idea.trim(),
-      targets: () => selection === selectionGeneration && ownsComposerDraft(owner) && selectedProjectId === project &&
-          authoredComposerText() === source && !imageDrafts.get(owner.key)?.length
-        ? sessions.filter(row => instantMainChat(row) && (row.projectId ?? null) === project) : [],
-      bound: target => selectSession(target),
-      consumed() {} // The source is New Chat's draft. Do not clear the destination composer.
-    });
-    return;
+  instantInline?.select(chat?.id ?? null, chat ? chat.projectId ?? null : selectedProjectId);
+  instantInline?.arm();
+  return instantInline?.isArmed() === true;
+}
+
+function submitInstant(idea: string): void {
+  if (!instantInline?.isArmed() || !instantPlainDraft()) {
+    toast(t('Instant needs a plain text draft without attachments, skills, plans or message edits.')); return;
   }
-  instantDialog?.open(chat.id, chat.projectId ?? null, {
-    idea: idea.trim(),
+  const input = $<HTMLTextAreaElement>('chatInput');
+  const source = input.value, owner = composerDraftOwner();
+  const generation = selectionGeneration;
+  const newChat = selectedId === null;
+  const owned = () => selectionGeneration === generation && ownsComposerDraft(owner);
+  const current = () => owned() && instantPlainDraft() && authoredComposerText() === source;
+  instantInline.submit({
+    idea, current, owned,
     consumed() {
-      if (!ownsComposerDraft(owner) || authoredComposerText() !== source || imageDrafts.get(owner.key)?.length) return;
+      if (!current()) return;
       replaceComposerDraft(); inputDrafts.delete(owner.key); input.value = ''; skillPicker?.restore();
       input.dispatchEvent(new Event('input', { bubbles: true }));
+    },
+    bound(id) {
+      if (newChat && selectionGeneration === generation && selectedId === null && newChatSelected) return openScheduledChat(id);
     }
   });
 }
 
 /** What a slash command does, picked from the composer menu or typed at the start of a message. */
 function runComposerCommand(name: string): void {
-  if (name === 'instant') { openInstant($<HTMLTextAreaElement>('chatInput').value); return; }
+  if (name === 'instant') { armInstant(); return; }
   if (name === 'plan') { $('createPlan').click(); return; }
   if (name === 'compact') { $('compactSession').click(); return; }
   if (name === 'goal' || name === 'loop') {
@@ -1609,7 +1620,8 @@ async function sendTypedCommand(controlAction: boolean, delivery?: 'auto' | 'aft
     if (library.skills.some(skill => skill.id === name)) {
       toast(t('Choose Instant from the menu, or type /prompt instant to use the skill.')); return;
     }
-    openInstant(draft.slice(typed[0].length)); return;
+    if (armInstant()) submitInstant(draft.slice(typed[0].length));
+    return;
   }
   if (!typed || !known || !library || library.skills.some(skill => skill.id === name)) {
     if (taskPlans.has(draftKey())) { if (!$('createPlan').dataset.busy) void createTaskPlan(deps.state()?.config.ui.planBackend ?? 'chatgpt'); }
@@ -2661,8 +2673,8 @@ function dateHeading(section: DateSection): HTMLElement {
 function syncInstantSelection(): void {
   const chat = openChatSummary();
   const child = chat?.origin?.kind === 'worker' || chat?.origin?.kind === 'helper';
-  if (child) instantDialog?.reset();
-  else instantDialog?.select(chat?.id ?? null, chat?.projectId ?? selectedProjectId);
+  if (child || (selectedId !== null && !chat)) instantInline?.reset();
+  else instantInline?.select(chat?.id ?? null, chat ? chat.projectId ?? null : selectedProjectId);
 }
 
 function paintSessions(): void {
@@ -3556,8 +3568,10 @@ function paintDeliveryControls(): void {
   $('sendOptions').hidden = !canInject && !canSendDirectly && !queueAtFinish;
   const send = $<HTMLButtonElement>('chatSend');
   const planMode = taskPlans.has(draftKey()), preparedPlan = currentPreparedPlan();
-  send.disabled = !!preparedPlan && (preparedPlan.sending || preparedPlan.stages.some(stage => !stage.trim()));
-  send.dataset.action = stop ? 'stop' : 'send';
+  const instant = instantInline?.isArmed() === true;
+  send.disabled = instant ? instantInline!.blocksSubmission() : !!preparedPlan && (preparedPlan.sending || preparedPlan.stages.some(stage => !stage.trim()));
+  if (instant) { $('sendOptions').hidden = true; $('queueAtFinish').hidden = true; }
+  send.dataset.action = stop && !instant ? 'stop' : 'send';
   ui(send, 'aria-label', () => stop ? (controlledStopPending ? t("Stop requested") : t("Stop turn")) : t("Send message"));
   paintedPendingCancel = stop && !working && !held && pending ? { id: pending.id, target: selectedId, selection: selectionGeneration } : null;
   if (stop && !working && !held && pending) ui(send, 'aria-label', () => t("Cancel delivery"));
@@ -3566,7 +3580,11 @@ function paintDeliveryControls(): void {
   else if (planMode && !stop) ui(send, 'aria-label', () => t("Generate plan"));
   send.classList.toggle('is-plan-ready', !!preparedPlan && !stop);
   ui(send, 'title', () => stop && !working && !held && pending ? t("Cancel delivery") : preparedPlan && !stop ? planAction : planMode && !stop ? t("Click to generate plan") : '');
-  send.classList.toggle('is-stop', stop);
+  send.classList.toggle('is-stop', stop && !instant);
+  if (instant) {
+    ui(send, 'aria-label', () => t('Create plan'));
+    ui(send, 'title', () => t('Create plan'));
+  }
   for (const button of $('sendOptions').querySelectorAll<HTMLElement>('[data-delivery]')) {
     button.setAttribute('aria-checked', String(button.dataset.delivery === (nativeFiles && working && $<HTMLSelectElement>('sendMode').value !== 'tool' ? 'after-turn' : $<HTMLSelectElement>('sendMode').value)));
   }
@@ -3859,11 +3877,13 @@ function paintAutomationSwitch(): void {
   paintActiveGoal();
   const select = $<HTMLSelectElement>('chatAutomation');
   const mode = select.value;
-  $('composerModeIcon').className = `ico ph ph-${mode === 'loop' ? 'arrows-clockwise' : mode === 'goal' ? 'target' : 'chat-circle'}`;
-  $('composerSettings').dataset.mode = mode;
-  ui($('composerModeLabel'), 'textContent', () => mode === 'off' ? t('Normal') : mode === 'goal' ? t('Goal') : t('Loop'));
+  const instant = instantInline?.isArmed() === true;
+  $('composerModeIcon').className = `ico ph ph-${instant ? 'lightning' : mode === 'loop' ? 'arrows-clockwise' : mode === 'goal' ? 'target' : 'chat-circle'}`;
+  $('composerSettings').dataset.mode = instant ? 'instant' : mode;
+  ui($('composerModeLabel'), 'textContent', () => instant ? t('Instant') : mode === 'off' ? t('Normal') : mode === 'goal' ? t('Goal') : t('Loop'));
+  $('composerInstant').setAttribute('aria-checked', String(instant));
   for (const button of $('automationSwitch').querySelectorAll<HTMLButtonElement>('[data-mode]')) {
-    button.setAttribute('aria-checked', String(button.dataset.mode === select.value));
+    button.setAttribute('aria-checked', String(!instant && button.dataset.mode === select.value));
     button.disabled = select.disabled;
   }
   for (const button of $('automationSwitch').querySelectorAll<HTMLButtonElement>('[data-edit-mode]')) button.disabled = select.disabled;
@@ -9452,9 +9472,13 @@ function queuedWaitReason(entry: InputEntry): 'send-check' | 'extension' | 'tool
 export function chatApply(state: AppState, previous?: Config): void {
   const { config, bridge } = state;
   if (previous && previous.tunnel.profileId !== config.tunnel.profileId) {
-    instantDialog?.reset();
+    instantInline?.reset();
     syncInstantSelection();
   }
+  if (previous && (previous.multiAgent.enabled !== config.multiAgent.enabled ||
+      previous.multiAgent.autoWorktrees !== config.multiAgent.autoWorktrees ||
+      instantWorkerLimit(previous.multiAgent) !== instantWorkerLimit(config.multiAgent) ||
+      previous.readOnly !== config.readOnly)) instantInline?.refresh();
   if (previous && JSON.stringify(previous.roots) !== JSON.stringify(config.roots)) reviewPanel?.invalidateChatEdits();
   applyRouteSettling(state.status.routeSettlingUntil ?? 0);
   if (bridgePresent !== bridge.present) { bridgePresent = bridge.present; paintPendingInputs(); }
@@ -10273,6 +10297,10 @@ let composerDiscoveryGeneration = 0;
 async function sendComposer(delivery?: 'finish' | 'auto' | 'after-turn', plan?: string[], planObjective?: string, controlAction = false): Promise<boolean | void> {
   const input = $<HTMLTextAreaElement>('chatInput');
   const key = draftKey();
+  if (instantInline?.isArmed() && !controlAction) {
+    submitInstant(input.value);
+    return;
+  }
   // Taken by this send whatever happens next, so a send that stops early marks no later message.
   const picture = pictureRequestFor === key;
   pictureRequestFor = null;
@@ -10539,7 +10567,7 @@ export async function openScheduledChat(sessionId: string): Promise<void> {
 }
 
 function selectNewChat(projectId: string | null = null, branch: typeof newChatBranch = null): void {
-  instantDialog?.reset();
+  instantInline?.reset();
   quoteSelection?.reset();
   if (editingQuestion) endEditing(true);
   newChatBranch = branch;
@@ -10661,8 +10689,7 @@ export function initChat(next: Deps): void {
   $('composerInstant').addEventListener('click', () => {
     $('composerSettings').querySelector<HTMLElement>('summary')!.focus();
     $<HTMLDetailsElement>('composerSettings').open = false;
-    const input = $<HTMLTextAreaElement>('chatInput');
-    openInstant(input.value.replace(/^\s*\/instant(?=\s|$)/i, ''));
+    armInstant();
   });
   $('automationSwitch').addEventListener('click', (event) => {
     const edit = (event.target as HTMLElement).closest<HTMLButtonElement>('[data-edit-mode]');
@@ -10671,8 +10698,9 @@ export function initChat(next: Deps): void {
       openObjectiveEditor(edit.dataset.editMode as 'goal' | 'loop');
       return;
     }
-    const button = (event.target as HTMLElement).closest<HTMLButtonElement>('[data-mode]');
-    if (!button || button.disabled) return;
+    const button = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-mode]');
+    if (!button || button.disabled || instantInline?.isStarting()) return;
+    instantInline?.disarm();
     const select = $<HTMLSelectElement>('chatAutomation');
     select.value = button.dataset.mode!;
     select.dispatchEvent(new Event('change'));
@@ -10680,6 +10708,8 @@ export function initChat(next: Deps): void {
     $('composerSettings').querySelector<HTMLElement>('summary')!.focus();
   });
   $('chatAutomation').addEventListener('change', async () => {
+    if (instantInline?.isStarting()) return;
+    instantInline?.disarm();
     goalIntentGeneration++;
     const select = $<HTMLSelectElement>('chatAutomation');
     objectiveEditMode = null;
@@ -11007,7 +11037,7 @@ export function initChat(next: Deps): void {
   // The composer's Share a folder means a folder on this computer: straight to the picker.
   $('composerFolder').addEventListener('click', () => void addLocalProject());
   scheduleDialog = initScheduleDialog(api, () => void paintScheduleLine());
-  instantDialog = initInstantDialog(api, () => {
+  instantInline = initInstantInline(api, () => {
     const config = deps.state()?.config;
     if (!config?.multiAgent?.enabled) {
       const path = [t('Settings'), t('Workspace'), t('Permissions')].join(' → ');
@@ -11016,7 +11046,8 @@ export function initChat(next: Deps): void {
     if (config.readOnly) return t('off in read-only mode');
     if (config.multiAgent.autoWorktrees) return t('Instant is unavailable with isolated worker worktrees.');
     return instantWorkerLimit(config.multiAgent);
-  });
+  }, () => { paintAutomationSwitch(); paintDeliveryControls(); });
+  syncInstantSelection();
   let sshDialogGeneration = 0;
   const sshProjectDialog = initSshProjectDialog(api, (project, known, asked) => {
     showAddedProject(project, sshDialogGeneration);
@@ -11053,6 +11084,7 @@ export function initChat(next: Deps): void {
     jumpOwnMessage(event.key === 'ArrowUp' ? -1 : 1);
   });
   $('chatInput').addEventListener('input', () => {
+    instantInline?.inputChanged();
     recall = null;
     // The same message recalled again later must change the live region to be read again.
     const recalled = $('recallAnnounce'); if (recalled.textContent) recalled.textContent = '';
@@ -11079,7 +11111,7 @@ export function initChat(next: Deps): void {
     else if (event.key === 'Enter' && event.shiftKey && (event.metaKey || event.ctrlKey) && !event.isComposing) {
       event.preventDefault();
       if (!authoredComposerText().trim() && !imageDrafts.get(draftKey())?.length) return;
-      if ($('sendOptions').hidden || currentPreparedPlan() || taskPlans.has(draftKey())) { $<HTMLFormElement>('composer').requestSubmit(); return; }
+      if (instantInline?.isArmed() || $('sendOptions').hidden || currentPreparedPlan() || taskPlans.has(draftKey())) { $<HTMLFormElement>('composer').requestSubmit(); return; }
       retireDictation();
       const other = $<HTMLSelectElement>('sendMode').value === 'after-turn' ? 'auto' : 'after-turn';
       // A leading app command runs as Enter would run it, not as a Skill directive.
@@ -11198,6 +11230,8 @@ export function initChat(next: Deps): void {
     dock.append(jump); pane.append(dock);
   }
   $('createPlan').addEventListener('click', () => {
+    if (instantInline?.isStarting()) return;
+    instantInline?.disarm();
     // The toolbar toggle only arms planning; Send/Enter generates from the draft.
     if (taskPlans.has(draftKey())) dismissTaskPlan();
     else { taskPlans.set(draftKey(), { text: '', requestId: null, stages: null, sending: false, progress: null, error: null }); paintTaskPlan(); $('chatInput').focus(); }
@@ -11207,7 +11241,13 @@ export function initChat(next: Deps): void {
     // Explicit user submission ends dictation; no transcript event can rewrite a new draft.
     retireDictation();
     const controlAction = event.submitter === $('chatSend') && $('chatSend').dataset.action === 'stop';
-    if (currentPreparedPlan()) void sendPreparedPlan();
+    if (instantInline?.isArmed()) {
+      // Only a leading /instant is a control while the mode is armed; task text
+      // beginning with another slash is still plain input, not a normal dispatch.
+      const source = $<HTMLTextAreaElement>('chatInput').value;
+      submitInstant(source.replace(/^\s*\/instant(?=\s|$)/i, ''));
+    }
+    else if (currentPreparedPlan()) void sendPreparedPlan();
     else if (!controlAction && /^\s*\/[a-z]/i.test($<HTMLTextAreaElement>('chatInput').value)) void sendTypedCommand(controlAction);
     // The button showed Stop (or Cancel): that is what it does, also with Plan armed (CodeRabbit).
     else if (controlAction) void sendComposer(undefined, undefined, undefined, true);

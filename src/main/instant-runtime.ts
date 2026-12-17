@@ -4,8 +4,9 @@ import { getChatModels } from './chat-models.js';
 import { onChatsAtOnceChange } from './chats-at-once.js';
 import { getConfig } from './config.js';
 import { readDurable, writeDurableNow } from './durable.js';
-import { draftInstantPlan } from './goal.js';
+import { draftInstantPlan, summarizeInstantRun } from './goal.js';
 import { setInstantSendAuthority } from './instant-authority.js';
+import { openInstantChat } from './instant-opening.js';
 import { createInstantController, checkInstantTextResult } from './instant-controller.js';
 import { cancelInstantWorker, dispatchInstantWorker, instantWorkerModel, instantWorkerOutcome, recoverInstantWorkerRef, InstantWorkerCapacityError } from './instant-worker.js';
 import { logWarn } from './logger.js';
@@ -48,7 +49,10 @@ export const instantController = createInstantController({
     return { conversationId: session.conversationId, projectId: exact.projectId ?? null };
   },
   profileId: () => getConfig().tunnel.profileId ?? 'default',
-  draftPlan: (idea, concurrency) => draftInstantPlan(idea, concurrency, undefined, shutdown.signal),
+  openChat: openInstantChat,
+  draftPlan: (idea, concurrency, model) => draftInstantPlan(idea, concurrency, undefined, shutdown.signal, model),
+  reviewPrime: (tasks, model, signal, profile) => summarizeInstantRun(tasks, model, AbortSignal.any([signal, shutdown.signal]), profile),
+  primeIdle: requestInstantPump,
   maxWorkers,
   canPump: () => !stopped,
   workerModel: () => instantWorkerModel(getChatModels()),

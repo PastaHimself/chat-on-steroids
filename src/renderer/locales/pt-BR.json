@@ -4314,5 +4314,14 @@
   "Schedule for later": "Agendar para mais tarde",
   "Earliest start": "Início mais cedo possível",
   "View full plan": "Ver plano completo",
-  "Plan a task and hand it to Instant workers.": "Planeje uma tarefa e atribua-a aos agentes Instant."
+  "Plan a task and hand it to Instant workers.": "Planeje uma tarefa e atribua-a aos agentes Instant.",
+  "Describe the task in the message box, then send it to create a plan.": "Descreva a tarefa na caixa de mensagem e envie para criar um plano.",
+  "Task plan": "Plano de tarefas",
+  "Prime summary (advisory)": "Resumo do agente principal (informativo)",
+  "Waiting for the Instant prime to summarize.": "Aguardando o resumo do agente principal do Instant.",
+  "The Instant prime summary is unavailable.": "O resumo do agente principal do Instant não está disponível.",
+  "Instant prime + {0} workers": "Agente principal do Instant + {0} agentes de execução",
+  "Instant prime + {0} workers|many": "Agente principal do Instant + {0} agentes de execução",
+  "Instant prime + {0} workers|one": "Agente principal do Instant + {0} agente de execução",
+  "Approval opens this chat with one setup message now. The scheduled time applies to worker tasks.": "A aprovação abre esta conversa agora com uma mensagem inicial. O horário agendado vale para as tarefas dos agentes de execução."
 }

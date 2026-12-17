@@ -1749,7 +1749,7 @@ it('keeps the app clock when ChatGPT reports a written time later than the app s
 
 it('opens Instant from its menu and from a typed command without sending the idea as an ordinary message', async () => {
   const { w, live, input, row } = await slash('instant');
-  const dialog = w.document.getElementById('instantDialog') as HTMLDialogElement;
+  const panel = w.document.getElementById('instantPanel')!;
   const api = (w as any).api;
   const { data: { config } } = await api.getState();
   config.readOnly = false;
@@ -1762,16 +1762,16 @@ it('opens Instant from its menu and from a typed command without sending the ide
   api.instantStart = vi.fn(async () => ({ ok: true, data: { sessionId: summary([]).id, projectId: null, runId: 'run',
     status: 'running', notBefore: 0, maxWorkers: 2, tasks: [{ ...task, status: 'pending' }] } }));
   row!.click(); await settle();
-  expect(dialog.open).toBe(true);
+  expect(panel.hidden).toBe(false);
+  expect(panel.closest('dialog')).toBeNull();
   expect(api.instantPlan).not.toHaveBeenCalled();
   expect(w.document.getElementById('instantWorkers')).toBeNull();
-  w.document.getElementById('instantClose')!.click();
+  w.document.querySelector<HTMLElement>('#automationSwitch [data-mode="off"]')!.click(); await settle();
+  expect(panel.hidden).toBe(true);
   input.value = '/instant Audit this module';
   w.document.getElementById('composer')!.dispatchEvent(new w.Event('submit', { bubbles: true, cancelable: true }));
   await settle();
-  expect(dialog.open).toBe(true);
-  expect((w.document.getElementById('instantIdea') as HTMLTextAreaElement).value).toBe('Audit this module');
-  w.document.getElementById('instantCreate')!.click(); await settle();
+  expect(panel.hidden).toBe(false);
   expect(api.instantPlan).toHaveBeenCalledWith({ sessionId: summary([]).id, projectId: null, idea: 'Audit this module', concurrency: 2 });
   expect(api.instantStart).not.toHaveBeenCalled();
   expect(w.document.getElementById('instantNextText')?.textContent).toBe('Review the schema');
@@ -1787,7 +1787,7 @@ it.each([
   { name: 'same-name skill', existing: true, skills: [{ id: 'instant', name: 'Instant' }], opens: false }
 ])('never sends a typed Instant task to the normal composer: $name', async ({ existing, skills, opens }) => {
   const { w, live, input } = await typed('/instant preserve me', skills, existing);
-  expect((w.document.getElementById('instantDialog') as HTMLDialogElement).open).toBe(opens);
+  expect(w.document.getElementById('instantPanel')?.hidden).toBe(!opens);
   expect(input.value).toBe('/instant preserve me');
   expect(live.sent).toHaveLength(0);
 });

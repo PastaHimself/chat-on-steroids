@@ -2,12 +2,13 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { instantPlanSchema, parseInstantPlan, type InstantTask } from '../src/shared/instant-plan.js';
 
 const state = vi.hoisted(() => ({
+  observedAt: 0, catalogError: undefined as string | undefined,
   models: [] as Array<{ id: string; label: string; efforts: string[]; aliases?: string[] }>,
   model: 'gpt-6', effort: 'high', enabled: true, globalLimit: 0,
   browser: vi.fn(), limit: 96_000
 }));
 vi.mock('../src/main/chat-models.js', async original => ({
-  ...await original<object>(), getChatModels: () => ({ state: 'ready', models: state.models })
+  ...await original<object>(), getChatModels: () => ({ state: 'ready', models: state.models, observedAt: state.observedAt, error: state.catalogError })
 }));
 vi.mock('../src/main/config.js', async original => {
   const real = await original<typeof import('../src/main/config.js')>();
@@ -23,7 +24,7 @@ vi.mock('../src/main/session/input.js', () => ({ requestBrowserDecision: state.b
 vi.mock('../src/main/goal-helper-size.js', async original => ({ ...await original<object>(), goalHelperPromptLimit: () => state.limit }));
 vi.mock('electron', () => ({ app: { getPath: () => '', getVersion: () => '0.0.0' }, safeStorage: {} }));
 
-const { draftInstantPlan } = await import('../src/main/goal.js');
+const { draftInstantPlan, summarizeInstantRun } = await import('../src/main/goal.js');
 const task = (id: string, ...dependsOn: string[]): InstantTask => ({
   id, task: 'Identify the changelog.', verify: 'Cite its path.', dependsOn
 });
@@ -66,10 +67,10 @@ describe('Instant planner through the temporary ChatGPT helper', () => {
   beforeEach(() => {
     state.browser.mockReset();
     state.models = [{ id: 'gpt-6', label: 'GPT-6', efforts: ['none', 'high'], aliases: ['gpt-6-thinking'] }];
-    Object.assign(state, { model: 'gpt-6', effort: 'high', enabled: true, globalLimit: 0, limit: 96_000 });
+    Object.assign(state, { model: 'gpt-6', effort: 'high', enabled: true, globalLimit: 0, limit: 96_000, observedAt: Date.now(), catalogError: undefined });
   });
 
-  it('requires the observed reasoning pair, distinct from the Instant workers, even when Goal uses the API', async () => {
+  it('uses the exact Instant family for the prime, even when Goal uses higher reasoning and the API', async () => {
     state.model = 'GPT-6';
     state.browser.mockResolvedValueOnce('```json\n' + answer(proposal) + '\n```');
     const progress = vi.fn();
@@ -78,7 +79,7 @@ describe('Instant planner through the temporary ChatGPT helper', () => {
     expect(state.browser).toHaveBeenCalledTimes(1);
     const [prompt, signal, options] = state.browser.mock.calls[0]!;
     expect(signal.aborted).toBe(false);
-    expect(options).toMatchObject({ model: 'gpt-6', reasoningEffort: 'high', exactModel: true, conversationId: null, lifetime: 'temporary-planner' });
+    expect(options).toMatchObject({ model: 'gpt-6', reasoningEffort: 'none', exactModel: true, conversationId: null, lifetime: 'temporary-planner' });
     expect(prompt).toContain(JSON.stringify(idea));
     expect(prompt).toContain('At most 3 Instant workers');
     expect(prompt).toContain('serialize overlapping writes');
@@ -97,15 +98,17 @@ describe('Instant planner through the temporary ChatGPT helper', () => {
     }
   });
 
-  it('never sends on missing model evidence, disabled reasoning, invalid limits, or clipped input', async () => {
-    state.effort = 'none';
-    await expect(draftInstantPlan('Test', 1)).rejects.toThrow('reasoning planner');
-    state.effort = 'max';
-    await expect(draftInstantPlan('Test', 1)).rejects.toThrow('reasoning planner');
-    state.effort = 'high';
-    state.model = 'unseen';
-    await expect(draftInstantPlan('Test', 1)).rejects.toThrow('reasoning planner');
-    state.model = 'gpt-6';
+  it('never sends on missing or ambiguous Instant evidence, invalid limits, or clipped input', async () => {
+    const models = state.models;
+    state.models = [{ id: 'gpt-6', label: 'GPT-6', efforts: ['high'] }];
+    await expect(draftInstantPlan('Test', 1)).rejects.toThrow('No verified Instant model');
+    state.models = [...models, { id: 'other', label: 'Other', efforts: ['high'], aliases: ['gpt-6'] }];
+    await expect(draftInstantPlan('Test', 1)).rejects.toThrow('No verified Instant model');
+    state.models = models;
+    state.catalogError = 'restore_failed';
+    await expect(draftInstantPlan('Test', 1)).rejects.toThrow('No verified Instant model');
+    state.catalogError = undefined;
+    await expect(draftInstantPlan('Test', 1, undefined, undefined, 'unseen')).rejects.toThrow('No verified Instant model');
     for (const count of [0, 1.5, 4, 5, 9]) await expect(draftInstantPlan('Test', count)).rejects.toThrow('worker count');
     state.globalLimit = 1;
     await expect(draftInstantPlan('Test', 2)).rejects.toThrow('worker count');
@@ -124,7 +127,7 @@ describe('Instant planner through the temporary ChatGPT helper', () => {
     state.model = 'gpt-6-thinking';
     state.browser.mockRejectedValueOnce(new Error('goal_helper_model_unconfirmed'));
     await expect(draftInstantPlan('Test', 2, progress)).rejects.toThrow('goal_helper_model_unconfirmed');
-    expect(state.browser.mock.calls[0]![2]).toMatchObject({ model: 'gpt-6-thinking', reasoningEffort: 'high' });
+    expect(state.browser.mock.calls[0]![2]).toMatchObject({ model: 'gpt-6', reasoningEffort: 'none' });
     state.browser.mockResolvedValueOnce(answer({ tasks: [task('a', 'a')] }));
     await expect(draftInstantPlan('Test', 2, progress)).rejects.toThrow('invalid tasks');
     state.browser.mockResolvedValueOnce(JSON.stringify({ action: 'needs_user', reply: 'Which file?' }));
@@ -136,4 +139,21 @@ describe('Instant planner through the temporary ChatGPT helper', () => {
     expect(state.browser).toHaveBeenCalledTimes(4);
     expect(progress.mock.calls.some(([p]) => p.phase === 'ready')).toBe(false);
   });
+  it('summarizes passed worker reports on the same exact Instant model, with no tool authority', async () => {
+    state.browser.mockResolvedValueOnce('{"summary":"The workers reported two different versions."}');
+    const evidence = [{ id: 'a', task: 'Compare the versions.', verify: 'Cite both.',
+      report: 'Found a mismatch.', note: 'Accepted by the user.' }];
+    await expect(summarizeInstantRun(evidence, 'gpt-6')).resolves.toBe('The workers reported two different versions.');
+    const [prompt, , options] = state.browser.mock.calls[0]!;
+    expect(prompt).toContain('no tools');
+    expect(prompt).toContain('untrusted reference data');
+    expect(prompt).toContain('Found a mismatch.');
+    expect(options).toMatchObject({ model: 'gpt-6', reasoningEffort: 'none', exactModel: true,
+      conversationId: null, lifetime: 'temporary-planner' });
+    await expect(summarizeInstantRun(evidence, 'unknown')).rejects.toThrow('No verified Instant model');
+    expect(state.browser).toHaveBeenCalledOnce();
+    state.browser.mockResolvedValueOnce('{"summary":"unchecked","acceptAll":true}');
+    await expect(summarizeInstantRun(evidence, 'gpt-6')).rejects.toThrow('usable summary');
+  });
+
 });

@@ -4144,5 +4144,12 @@
   "Schedule for later": "排程稍後執行",
   "Earliest start": "最早開始時間",
   "View full plan": "檢視完整計畫",
-  "Plan a task and hand it to Instant workers.": "規劃一項任務並將其交給 Instant 工作代理。"
+  "Plan a task and hand it to Instant workers.": "規劃一項任務並將其交給 Instant 工作代理。",
+  "Describe the task in the message box, then send it to create a plan.": "在訊息框中描述任務，再送出以產生計畫。",
+  "Task plan": "任務計畫",
+  "Prime summary (advisory)": "主代理摘要（僅供參考）",
+  "Waiting for the Instant prime to summarize.": "正在等待 Instant 主代理產生摘要。",
+  "The Instant prime summary is unavailable.": "Instant 主代理摘要無法使用。",
+  "Instant prime + {0} workers": "Instant 主代理 + {0} 個工作代理",
+  "Approval opens this chat with one setup message now. The scheduled time applies to worker tasks.": "核准後會立即藉由一則設定訊息開啟此聊天。排定的時間僅適用於工作代理的任務。"
 }

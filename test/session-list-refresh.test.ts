@@ -1339,29 +1339,35 @@ it('opens Instant from Normal on a blank composer without sending or clearing ei
   input.dispatchEvent(new w.Event('input', { bubbles: true }));
   w.document.querySelector<HTMLElement>('#composerSettings > summary')!.click();
   $<HTMLButtonElement>('composerInstant').click();
-  expect($<HTMLDialogElement>('instantDialog').open).toBe(true);
-  expect($<HTMLTextAreaElement>('instantIdea').value).toBe('Draft from New Chat');
-  expect($('instantTargetRow').hidden).toBe(true);
+  expect($('instantPanel').hidden).toBe(false);
+  expect($('instantPanel').closest('#composerDock')).not.toBeNull();
+  expect($('instantPanel').closest('dialog')).toBeNull();
+  expect($('instantChatTarget')).toBeNull();
+  expect($('composerModeLabel').textContent).toBe('Instant');
   expect(input.value).toBe('Draft from New Chat');
   expect(instantPlan).not.toHaveBeenCalled();
   expect(sendInput).not.toHaveBeenCalled();
 
-  $<HTMLButtonElement>('instantCreate').click();
+  $('composer').dispatchEvent(new w.Event('submit', { bubbles: true, cancelable: true }));
   await vi.waitFor(() => expect($('instantNextText').textContent).toBe('Check the title'));
   expect(instantPlan).toHaveBeenCalledWith({ idea: 'Draft from New Chat', sessionId: null, projectId: null, concurrency: 2 });
-  const target = $<HTMLSelectElement>('instantChatTarget');
-  expect([...target.options].map(option => option.value)).toEqual(['', main.id]);
-  expect($<HTMLButtonElement>('instantStart').disabled).toBe(true);
+  expect($<HTMLButtonElement>('instantStart').disabled).toBe(false);
+  expect($('instantSetupNote').hidden).toBe(false);
   expect(instantStatus).not.toHaveBeenCalled();
   expect(input.value).toBe('Draft from New Chat');
 
-  $<HTMLButtonElement>('instantClose').click();
   (w.document.querySelector('[data-id="instant-main"]') as HTMLElement).click();
   input.value = 'Draft already in the main chat';
   input.dispatchEvent(new w.Event('input', { bubbles: true }));
   $<HTMLButtonElement>('composerInstant').click();
-  expect($<HTMLTextAreaElement>('instantIdea').value).toBe('Draft already in the main chat');
+  expect($('instantNext').hidden).toBe(true);
   expect(input.value).toBe('Draft already in the main chat');
   expect(instantStatus).toHaveBeenCalledWith(main.id);
+  await vi.waitFor(() => expect($<HTMLButtonElement>('chatSend').disabled).toBe(false));
+  $('composer').dispatchEvent(new w.Event('submit', { bubbles: true, cancelable: true }));
+  await vi.waitFor(() => expect(instantPlan).toHaveBeenLastCalledWith({
+    idea: 'Draft already in the main chat', sessionId: main.id, projectId: null, concurrency: 2
+  }));
+  expect($('instantSetupNote').hidden).toBe(true);
   expect(sendInput).not.toHaveBeenCalled();
 });

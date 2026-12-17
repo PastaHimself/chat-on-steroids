@@ -1,18 +1,31 @@
-/* Keep controls reachable even when the planner returns its full task budget. */
-.instant-dialog[open] { display: flex; flex-direction: column; overflow: hidden; }
-.instant-dialog > .plugin-dialog-body { min-height: 0; overflow-y: auto; overflow-wrap: anywhere; }
-.instant-dialog > .pet-delete-actions { margin: 0; flex-wrap: wrap; }
-#instantLine > button { flex-shrink: 0; }
-#instantDraft > p, #instantStatus { margin: 0; color: var(--soft); }
-#instantDraft:not([hidden]) + #instantStatus:not(:empty) { margin-top: 16px; }
-#instantMessage, .instant-task-text { white-space: pre-wrap; user-select: text; }
-#instantTasks { list-style: none; padding: 0; margin: 12px 0 0; }
-#instantTasks li { display: grid; gap: 6px; padding: 14px 0; border-top: 1px solid var(--edge); }
+/* The existing chat dock owns Instant alongside ordinary plans and schedules. */
+.instant-inline { min-width: 0; display: grid; gap: 5px; padding: 7px 12px; color: var(--soft); border-bottom: 1px solid var(--edge); font-size: calc(13px * var(--text-scale, 1)); overflow-wrap: anywhere; }
+.instant-inline[hidden], .instant-inline [hidden] { display: none; }
+.instant-header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
+.instant-header strong, .instant-inline summary, #instantNextTitle, #instantPrimeTitle { color: var(--ink); }
+.instant-header strong { display: inline-flex; gap: 6px; align-items: center; }
+.instant-inline :is(p, ol) { margin: 0; }
+.instant-inline summary { width: fit-content; cursor: pointer; }
+.instant-inline summary:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; border-radius: 2px; }
+.instant-actions, .instant-time, .instant-review { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; }
+.instant-actions:has(> :not([hidden])) { padding-top: 2px; }
+.instant-actions:not(:has(> :not([hidden]))) { display: none; }
+.instant-time { margin: 5px 0; }
+.instant-time input { min-width: 0; max-width: 100%; }
+.instant-task-text, #instantMessage, #instantNextText, #instantPrimeText { white-space: pre-wrap; user-select: text; }
+#instantTasks { list-style: none; padding: 0 6px 0 0; margin-top: 5px; max-height: min(180px, 23vh); overflow-y: auto; overscroll-behavior: contain; }
+#instantTasks li { display: grid; gap: 3px; padding: 6px 0; border-top: 1px solid var(--edge); }
 #instantTasks li:first-child { padding-top: 0; border: 0; }
 #instantTasks li:last-child { padding-bottom: 0; }
-#instantTasks .instant-heading { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
-#instantTasks .instant-heading span, #instantTasks small { color: var(--soft); font-size: calc(12px * var(--text-scale, 1)); }
+.instant-heading { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+.instant-heading span, #instantTasks small { color: var(--soft); font-size: calc(12px * var(--text-scale, 1)); }
 #instantTasks [data-state="blocked"] .instant-heading span { color: var(--red); }
 #instantTasks [data-state="passed"] .instant-heading span { color: var(--green); }
-#instantTasks .instant-report { padding: 10px 12px; background: var(--sunk); border-radius: var(--r-sm); }
-#instantTasks .instant-review { display: flex; flex-wrap: wrap; gap: 8px; }
+.instant-report { padding: 7px 9px; background: var(--sunk); border-radius: var(--r-sm); }
+.instant-next, .instant-prime { border-inline-start: 2px solid var(--edge); padding-inline-start: 8px; }
+#instantNextText, #instantPrimeText { max-height: 6em; overflow-y: auto; overscroll-behavior: contain; margin-top: 2px; }
+/* The normal-chat picker is not the model for this plan; leave its selection intact. */
+.composer:has(#composerSettings[data-mode="instant"]) :is(#modelMenu, #contextMeter) { display: none; }
+
+/* The absolute-positioned welcome headline can otherwise overlap a long New Chat plan. */
+.card.is-session:has(#instantPanel:not([hidden])) #timelineEmpty { visibility: hidden; }

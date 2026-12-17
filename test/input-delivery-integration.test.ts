@@ -2139,7 +2139,7 @@ it('requires a strict picker in the /instant planner HTTP claim before presentin
     expect((await post('/input/claim', claim)).body.input).toBeNull();
     const exact = { ...claim, strictModelCapable: true };
     expect((await post('/input/claim', exact)).body.input).toMatchObject({
-      text: expect.stringContaining(idea), model: 'gpt-6', reasoningEffort: 'high',
+      text: expect.stringContaining(idea), model: 'gpt-6', reasoningEffort: 'none',
       lifetime: 'temporary-planner', exactModel: true
     });
     expect((await post('/input/claim', { ...exact, authorize: true })).body.ok).toBe(true);
@@ -2153,6 +2153,36 @@ it('requires a strict picker in the /instant planner HTTP claim before presentin
     await writeDurableNow('chat-models', null);
   }
 });
+it.each(['claim', 'before permit', 'during permit'] as const)('revokes an exact Instant prime at %s when its live scope changes', async at => {
+  let profileCurrent = true;
+  const controller = new AbortController();
+  const answer = input.requestBrowserDecision('Private prime task', controller.signal, {
+    lifetime: 'temporary-planner', exactModel: true, model: 'gpt-6', reasoningEffort: 'none',
+    canSend: () => profileCurrent
+  }).then(() => null, (error: Error) => error);
+  const rename = fs.rename;
+  let writing: ReturnType<typeof vi.spyOn> | null = null;
+  try {
+    await vi.waitFor(async () => expect(await input.pendingBrowserInputs()).toHaveLength(1));
+    const { id } = (await input.listInputs())[0]!;
+    const claim = { id, owner: 'instant-prime-page', conversationId: null, requiresAuthorization: true, strictModelCapable: true };
+    if (at === 'claim') {
+      profileCurrent = false;
+      expect((await post('/input/claim', claim)).body.input).toBeNull();
+    } else {
+      expect((await post('/input/claim', claim)).body.input).toMatchObject({ exactModel: true });
+      if (at === 'before permit') profileCurrent = false;
+      else writing = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+        if (String(to).endsWith('session-input.json')) profileCurrent = false;
+        return rename(from, to);
+      });
+      expect((await post('/input/claim', { ...claim, authorize: true })).body.ok).toBe(false);
+    }
+    await expect(answer).resolves.toMatchObject({ message: 'The active profile or Instant model changed before Send.' });
+    expect((await input.listInputs()).find(row => row.id === id)).toMatchObject({ state: 'cancelled' });
+  } finally { writing?.mockRestore(); controller.abort(); }
+});
+
 it('completes only an explicitly temporary planner over HTTP without inventing a conversation id', async () => {
   const controller = new AbortController();
   const answer = input.requestBrowserDecision('Transient plan context', controller.signal, { lifetime: 'temporary-planner' });

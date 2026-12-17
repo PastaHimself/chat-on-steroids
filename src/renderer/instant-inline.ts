@@ -2,19 +2,31 @@ import type { AppApi } from '../preload/index.js';
 import type { InstantControlRequest, InstantDraftView, InstantView } from '../main/instant-controller.js';
 import type { InstantTask } from '../shared/instant-plan.js';
 import type { InstantQueueTask } from '../shared/instant-queue.js';
+import type { SessionSummary } from '../shared/session.js';
 import { $, el } from './dom.js';
 import { currentLanguage, onLanguageChange, t, tn } from './i18n.js';
-import { instantMainChat, type InstantChatTarget } from './instant-chat-picker.js';
 
 type InstantApi = Pick<AppApi, 'instantPlan' | 'instantStart' | 'instantStatus' | 'instantControl'>;
 type Scope = { sessionId: string | null; projectId: string | null };
 type Source = {
   idea: string;
+  current: () => boolean;
+  owned: () => boolean;
   consumed: () => void;
-  targets?: () => readonly InstantChatTarget[];
-  bound?: (sessionId: string) => void;
+  bound: (sessionId: string) => void | Promise<void>;
 };
+type Operation = 'read' | 'plan' | 'start' | 'control';
 const terminal = (run: InstantView) => run.status === 'cancelled' || run.status === 'completed';
+const primePending = (run: InstantView) => run.primeReviewState === 'queued' || run.primeReviewState === 'submitted';
+
+export function instantMainChat(chat: Pick<SessionSummary, 'conversationId' | 'origin' | 'browserRecoveryDismissedAt'>): boolean {
+  return !!chat.conversationId && !chat.browserRecoveryDismissedAt &&
+    chat.origin?.kind !== 'worker' && chat.origin?.kind !== 'helper';
+}
+
+function team(workers: number): string {
+  return tn('Instant prime + {0} worker', 'Instant prime + {0} workers', workers);
+}
 
 function progress(run: InstantView): string {
   if (run.stale) return terminal(run) ? t('cancelled') : t('Paused');
@@ -24,32 +36,27 @@ function progress(run: InstantView): string {
       : run.tasks.some(task => task.status === 'review') ? t('Waiting for you') : t('In progress')
     : { paused: t('Paused'), completed: t('Completed'), blocked: t('Blocked'),
       cancelled: t('cancelled'), approval: t('Needs approval') }[run.status];
-  return [state, t('{0} / {1} completed', [count, run.tasks.length]), tn('{0} worker', '{0} workers', run.maxWorkers)].join(' · ');
+  return [state, t('{0} / {1} completed', [count, run.tasks.length]), team(run.maxWorkers)].join(' · ');
 }
 
 /**
- * The renderer owns the draft and reads the selected chat's run. It never schedules a
- * worker message or infers completion. Closing the dialog leaves a compact dock row;
- * main keeps running without a mounted UI. Every mutation names the reviewed plan/run.
+ * Instant lives in the current chat's composer dock. Planning and approval
+ * use the same draft owner, never a renderer-picked chat or a second textarea.
  */
-export function initInstantDialog(api: InstantApi, limit: () => number | string) {
-  const dialog = $<HTMLDialogElement>('instantDialog');
-  const idea = $<HTMLTextAreaElement>('instantIdea');
-  const target = $<HTMLSelectElement>('instantChatTarget');
+export function initInstantInline(api: InstantApi, limit: () => number | string, onState: () => void) {
+  const panel = $('instantPanel');
+  const idea = $<HTMLTextAreaElement>('chatInput');
   const when = $<HTMLInputElement>('instantWhen');
   const list = $('instantTasks');
   const details = $<HTMLDetailsElement>('instantPlanDetails');
   const error = $('instantError');
-  const line = $('instantLine');
   const button = (id: string) => $<HTMLButtonElement>('instant' + id);
-  const create = button('Create'), start = button('Start'), back = button('Back');
+  const start = button('Start'), back = button('Back');
   const pause = button('Pause'), cancel = button('Cancel'), retry = button('Retry');
   let scope: Scope | null = null, source: Source | null = null;
   let plan: InstantDraftView | null = null, run: InstantView | null = null;
-  let busy: 'read' | 'plan' | 'start' | 'control' | null = null;
-  let needsRefresh = false, plannedWorkers = 0;
-  let shownTargets = new Map<string, InstantChatTarget>();
-  let targetsKey = '';
+  let busy: Operation | null = null, adoptingNew = false;
+  let armed = false, needsRefresh = false, plannedWorkers = 0;
   let timer: number | undefined, revision = 0, rendered = '';
   const countLimit = () => {
     const capacity = limit();
@@ -57,12 +64,7 @@ export function initInstantDialog(api: InstantApi, limit: () => number | string)
   };
   const showError = (reason = '') => { error.hidden = !reason; error.textContent = reason; };
   const clearTimer = () => { window.clearTimeout(timer); timer = undefined; };
-  const close = () => {
-    if (!dialog.open) return;
-    if (run && terminal(run)) line.hidden = true;
-    if (typeof dialog.close === 'function') dialog.close();
-    else dialog.removeAttribute('open');
-  };
+  const write = (node: HTMLElement, value: string) => { if (node.textContent !== value) node.textContent = value; };
 
   function taskRow(task: InstantTask | InstantQueueTask, reviewedRun?: string) {
     const row = el('li');
@@ -107,29 +109,6 @@ export function initInstantDialog(api: InstantApi, limit: () => number | string)
     return row;
   }
 
-  function updateTargets(visible: boolean) {
-    const candidates = visible ? (source?.targets?.() ?? []).filter(chat =>
-      instantMainChat(chat) && (chat.projectId ?? null) === scope?.projectId) : [];
-    const key = JSON.stringify(candidates.map(chat => [chat.id, chat.title, chat.conversationId]));
-    if (key !== targetsKey) {
-      const prior = shownTargets.get(target.value);
-      targetsKey = key;
-      shownTargets = new Map(candidates.map(chat => [chat.id, { ...chat }]));
-      const placeholder = el('option', '', t('Select a chat')) as HTMLOptionElement;
-      placeholder.value = '';
-      target.replaceChildren(placeholder);
-      for (const chat of candidates) {
-        const option = el('option', '', chat.title || t('Untitled chat')) as HTMLOptionElement;
-        option.value = chat.id;
-        target.append(option);
-      }
-      if (prior && shownTargets.get(prior.id)?.conversationId === prior.conversationId) target.value = prior.id;
-    }
-    $('instantTargetRow').hidden = !visible || !candidates.length;
-    $('instantNoTarget').hidden = !visible || !!candidates.length;
-    target.disabled = !!busy;
-  }
-
   function paintNext() {
     const pending = run?.tasks.filter(task => task.status === 'pending') ?? plan?.tasks ?? [];
     const eligible = run ? pending.find(task => task.dependsOn.every(id =>
@@ -152,46 +131,41 @@ export function initInstantDialog(api: InstantApi, limit: () => number | string)
   }
 
   function paint() {
-    const state = run ? progress(run) : plan ? t('Plan ready') + ' · ' + plan.workerModel
-      : busy === 'plan' ? t('Creating plan…') : busy === 'read' ? t('Loading…') : '';
-    const drafting = !run && !needsRefresh && busy !== 'read';
+    const state = busy === 'start' ? t('Starting…') : run ? progress(run) : plan ? t('Plan ready') + ' · ' + team(plannedWorkers)
+      : busy === 'plan' ? t('Creating plan…')
+        : busy === 'read' ? t('Loading…') : '';
     const active = run && !terminal(run);
     const review = run && active && !run.stale && run.status !== 'blocked' && run.tasks.some(task => task.status === 'review');
     const available = countLimit();
-    const enabled = available > 0;
-    const choosing = drafting && !!plan && scope?.sessionId === null;
-    updateTargets(choosing);
-    paintNext();
-    // Keep the live regions quiet on an unchanged poll.
-    if ($('instantStatus').textContent !== state) $('instantStatus').textContent = state;
-    $('instantMessage').hidden = !run?.message;
-    $('instantMessage').textContent = run?.message ?? '';
-    $('instantDraft').hidden = !drafting || !!plan;
-    $('instantSchedule').hidden = !drafting || !plan;
-    $('instantStopNote').hidden = !active;
-    $('instantReviewNote').hidden = !review;
-    line.hidden = !run && !plan && busy !== 'plan' && !needsRefresh;
-    const summary = t('Instant') + ' · ' + (needsRefresh ? t('Retry') : state);
-    if ($('instantLineText').textContent !== summary) $('instantLineText').textContent = summary;
-    idea.readOnly = !!plan || !!busy;
-    when.disabled = !!busy;
     const controlsBlocked = !!busy || needsRefresh;
-    create.hidden = !drafting || !!plan;
-    create.disabled = controlsBlocked || !enabled || !idea.value.trim();
-    back.hidden = start.hidden = !drafting || !plan;
+    panel.hidden = !armed && !run && !needsRefresh;
+    paintNext();
+    write($('instantStatus'), state);
+    $('instantMessage').hidden = !run?.message;
+    write($('instantMessage'), run?.message ?? '');
+    const prime = !run || run.stale ? '' : run.primeSummary ??
+      (primePending(run) ? t('Waiting for the Instant prime to summarize.') :
+        run.primeReviewState === 'unavailable' ? t('The Instant prime summary is unavailable.') : '');
+    $('instantPrime').hidden = !prime;
+    write($('instantPrimeText'), prime);
+    $('instantDraft').hidden = !armed || !!plan || !!busy || !!run || needsRefresh;
+    $('instantSchedule').hidden = !plan || !!run;
+    $('instantSetupNote').hidden = !plan || !!run || scope?.sessionId !== null;
+    $('instantReviewNote').hidden = !review;
+    when.disabled = !!busy;
+    back.hidden = start.hidden = !plan || !!run;
     back.disabled = !!busy;
-    start.disabled = controlsBlocked || !enabled || plannedWorkers !== available || (choosing && !target.value);
+    start.disabled = controlsBlocked || !available || plannedWorkers !== available || !source?.current();
     start.textContent = when.value ? t('Approve and schedule') : t('Approve and start');
     retry.hidden = !needsRefresh;
     retry.disabled = !!busy;
-    button('New').hidden = !run || !terminal(run) || needsRefresh;
+    button('New').hidden = !run || !terminal(run) || primePending(run) || needsRefresh;
     cancel.hidden = !active;
     pause.hidden = !run || run.stale === true || (run.status !== 'running' && run.status !== 'paused');
     pause.textContent = run?.status === 'paused' ? t('Resume') : t('Pause');
     pause.disabled = cancel.disabled = controlsBlocked;
     const tasks = run?.tasks ?? plan?.tasks ?? [];
     details.hidden = !tasks.length;
-    // Preserve keyboard focus and the reader's scroll position between identical status polls.
     const key = JSON.stringify([run?.runId, review, tasks]);
     if (key !== rendered) {
       rendered = key;
@@ -200,37 +174,39 @@ export function initInstantDialog(api: InstantApi, limit: () => number | string)
       if (review) details.open = true;
     }
     for (const btn of list.querySelectorAll('button')) btn.disabled = controlsBlocked;
-    if (drafting && plan && enabled && plannedWorkers !== available && error.hidden) {
+    if (armed && plan && available && plannedWorkers !== available && error.hidden) {
       showError(t('The Instant worker limit changed. Edit and create a new plan.'));
     }
-    if (drafting && !enabled && error.hidden) {
+    if (armed && !run && !available && error.hidden) {
       const problem = limit();
       showError(typeof problem === 'string' ? problem : t('Sub-agents are off'));
     }
+    onState();
   }
 
-  function prepare(next: Source | null) {
-    source = next; plan = null; run = null; plannedWorkers = 0;
-    idea.value = next?.idea ?? ''; when.value = '';
+  function discardPlan() {
+    source = null; plan = null; plannedWorkers = 0;
+    when.value = '';
     $<HTMLDetailsElement>('instantSchedule').open = false;
-    details.open = false;
-    $('instantZone').textContent = t("Times are this computer's ({0}).", [Intl.DateTimeFormat().resolvedOptions().timeZone]);
-    showError(); paint();
+    if (!run) details.open = false;
+    showError();
   }
 
   function scheduleRead() {
     clearTimer();
-    if (run && !terminal(run) && !run.stale && !needsRefresh && !busy) {
-      // Main has the only wake clock. A scheduled or paused queue needs infrequent reads.
-      const wait = run.status === 'running' ? Math.min(30_000, Math.max(2_000, run.notBefore - Date.now())) : 10_000;
+    if (run && (!terminal(run) || primePending(run)) && !run.stale && !needsRefresh && !busy) {
+      // Main owns the wake clock. The dock polls only the selected chat.
+      const wait = primePending(run) ? 2_000 : run.status === 'running' ? Math.min(30_000, Math.max(2_000, run.notBefore - Date.now())) : 10_000;
       timer = window.setTimeout(() => void read(true), wait);
     }
   }
 
   function accept(view: InstantView) {
     if (!scope || scope.sessionId !== view.sessionId || (!view.stale && scope.projectId !== view.projectId)) throw new Error(t('Operation failed'));
-    if (view.stale) view = { ...view, tasks: [] };
-    run = view; plan = null;
+    const differentRun = run?.runId !== view.runId;
+    run = view.stale ? { ...view, tasks: [] } : view;
+    discardPlan();
+    if (differentRun && run.tasks.length) details.open = true;
   }
 
   async function read(background = false) {
@@ -250,43 +226,46 @@ export function initInstantDialog(api: InstantApi, limit: () => number | string)
       needsRefresh = true;
       showError(failure instanceof Error ? failure.message : t('Operation failed'));
     } finally {
-      if (ticket === revision) {
-        busy = null; paint(); scheduleRead();
-        if (!background && dialog.open && !run && !plan && !needsRefresh) idea.focus();
-      }
+      if (ticket === revision) { busy = null; paint(); scheduleRead(); }
     }
   }
 
-  async function mutate(mode: 'plan' | 'start' | 'control', operation: () => Promise<InstantDraftView | InstantView>, bindTo?: string) {
+  async function mutate(mode: Exclude<Operation, 'read'>, operation: () => Promise<InstantDraftView | InstantView>) {
     if (busy || needsRefresh || !scope) return;
     clearTimer();
     const ticket = ++revision;
+    const started = source;
+    const beganNew = scope.sessionId === null;
     busy = mode; showError(); paint();
     try {
       const value = await operation();
       if (ticket !== revision) return;
-      if ('planId' in value) plan = value;
-      else {
-        if (bindTo) {
-          if (value.sessionId !== bindTo || value.projectId !== scope?.projectId) throw new Error(t('Operation failed'));
-          scope = { sessionId: bindTo, projectId: value.projectId };
+      if ('planId' in value) {
+        if (!source?.current()) { discardPlan(); return; }
+        plan = value;
+        details.open = true;
+      } else {
+        if (mode === 'start' && beganNew) {
+          if (!started?.owned() || !value.sessionId || value.stale || value.projectId !== scope?.projectId) throw new Error(t('Operation failed'));
+          scope = { sessionId: value.sessionId, projectId: value.projectId };
         }
         accept(value);
         if (mode === 'start') {
-          const started = source;
-          source = null;
+          armed = false;
+          details.open = true;
           started?.consumed();
-          if (bindTo) started?.bound?.(bindTo);
+          if (beganNew) {
+            adoptingNew = true;
+            try { await started?.bound(value.sessionId); } finally { adoptingNew = false; }
+          }
         }
       }
     } catch (failure) {
       if (ticket !== revision) return;
+      if (mode === 'plan' && !started?.current()) { discardPlan(); return; }
       showError(failure instanceof Error ? failure.message : t('Operation failed'));
     } finally {
-      if (ticket === revision) {
-        busy = null; paint(); scheduleRead();
-        if (dialog.open && plan && mode === 'plan') (scope?.sessionId === null && !target.disabled ? target : start).focus();
-      }
+      if (ticket === revision) { busy = null; paint(); scheduleRead(); }
     }
   }
 
@@ -298,86 +277,84 @@ export function initInstantDialog(api: InstantApi, limit: () => number | string)
     });
   }
 
-  create.onclick = () => {
-    const text = idea.value.trim(), concurrency = countLimit();
-    if (!scope || !text || plan || run || busy || concurrency < 1) return;
+  function submit(next: Source) {
+    const text = next.idea.trim(), concurrency = countLimit();
+    if (!scope || !armed || !text || busy || needsRefresh || concurrency < 1 || (run && !terminal(run))) return;
+    if (plan && source?.current()) return;
+    if (!next.current()) return;
     if (text.length > 12_000) { showError(t('Shorten the task to 12,000 characters or fewer.')); return; }
-    const request = { ...scope, idea: text, concurrency };
+    discardPlan();
+    run = null;
+    source = next;
     plannedWorkers = concurrency;
+    const request = { ...scope, idea: text, concurrency };
     void mutate('plan', async () => {
       const reply = await api.instantPlan(request);
       if (!reply.ok) throw new Error(t(reply.error));
       return reply.data;
     });
-  };
+  }
+
   start.onclick = () => {
-    if (!scope || !plan || run || busy || plannedWorkers !== countLimit()) return;
+    if (!scope || !plan || run || busy || plannedWorkers !== countLimit() || !source?.current()) return;
     const ms = when.value ? new Date(when.value).getTime() : undefined;
     if (when.validity.badInput || (ms !== undefined && (!Number.isFinite(ms) || ms <= Date.now() || ms > Date.now() + 86_400_000))) {
       showError(t('Choose a start time within the next 24 hours.')); when.focus(); return;
     }
-    let bind: { sessionId: string; conversationId: string } | undefined;
-    if (scope.sessionId === null) {
-      const shown = shownTargets.get(target.value);
-      const exact = shown && source?.targets?.().find(chat => chat.id === shown.id && instantMainChat(chat) &&
-        chat.conversationId === shown.conversationId && (chat.projectId ?? null) === scope?.projectId);
-      if (!exact?.conversationId) {
-        paint(); showError(t('Choose an existing main chat to start this plan.')); return;
-      }
-      bind = { sessionId: exact.id, conversationId: exact.conversationId };
-    }
-    const request = { planId: plan.planId, concurrency: plannedWorkers, ...(ms === undefined ? {} : { notBefore: ms }), ...(bind ? { bind } : {}) };
+    const request = { planId: plan.planId, concurrency: plannedWorkers, ...(ms === undefined ? {} : { notBefore: ms }) };
     void mutate('start', async () => {
       const reply = await api.instantStart(request);
       if (!reply.ok) throw new Error(t(reply.error));
       return reply.data;
-    }, bind?.sessionId);
+    });
   };
   pause.onclick = () => { if (run && !run.stale) void control({ runId: run.runId, action: run.status === 'paused' ? 'resume' : 'pause' }); };
   cancel.onclick = () => { if (run) void control({ runId: run.runId, action: 'cancel' }); };
-  back.onclick = () => { plan = null; showError(); paint(); idea.focus(); };
-  button('New').onclick = () => { prepare(null); idea.focus(); };
+  back.onclick = () => { discardPlan(); paint(); idea.focus(); };
+  button('New').onclick = () => { run = null; armed = true; discardPlan(); paint(); idea.focus(); };
   retry.onclick = () => void read();
-  idea.oninput = () => { if (!busy && !plan) { showError(); paint(); } };
   when.oninput = () => { if (!busy) { showError(); paint(); } };
-  target.onchange = () => { if (!busy) { showError(); paint(); } };
-  button('Close').onclick = close;
-  dialog.oncancel = event => { event.preventDefault(); close(); };
-  function reveal() {
-    if (!dialog.open) {
-      if (typeof dialog.showModal === 'function') dialog.showModal();
-      else dialog.setAttribute('open', '');
-    }
-    if (!plan && !run) idea.focus();
-  }
-  button('Open').onclick = reveal;
 
   function reset() {
     if (!scope) return;
-    ++revision; clearTimer(); close();
-    scope = null;
-    busy = null; needsRefresh = false;
-    prepare(null);
+    ++revision; clearTimer();
+    scope = null; run = null; armed = false;
+    busy = null; needsRefresh = false; adoptingNew = false;
+    discardPlan(); paint();
   }
   function select(sessionId: string | null, projectId: string | null) {
-    if (scope && scope.sessionId === sessionId && scope.projectId === projectId) {
-      if (dialog.open && plan) paint();
-      return;
-    }
+    // A catalog repaint can still report New Chat while its own just-created
+    // session is being loaded. An explicit New Chat or another selection resets.
+    if (adoptingNew && sessionId === null && scope?.projectId === projectId) return;
+    if (scope && scope.sessionId === sessionId && scope.projectId === projectId) return;
     reset();
-    if (sessionId) { scope = { sessionId, projectId }; void read(); }
+    scope = { sessionId, projectId };
+    if (sessionId) void read();
   }
   onLanguageChange(() => { rendered = ''; paint(); });
   window.addEventListener('beforeunload', () => { ++revision; clearTimer(); }, { once: true });
   return {
-    select, reset,
-    open(sessionId: string | null, projectId: string | null, next: Source) {
-      select(sessionId, projectId);
-      if (!scope) scope = { sessionId, projectId };
-      if (sessionId === null && plan) source = next;
-      if (!busy && !needsRefresh && (!run || terminal(run)) && (!plan || source?.idea !== next.idea)) prepare(next);
-      else if (busy === 'read') prepare(next);
-      reveal();
-    }
+    select, reset, submit,
+    arm() {
+      if (!scope || busy === 'start' || (run && (!terminal(run) || primePending(run)))) return;
+      if (run && terminal(run)) { run = null; discardPlan(); }
+      armed = true;
+      paint(); idea.focus();
+    },
+    disarm() {
+      if (!armed || busy === 'start') return;
+      if (busy === 'plan') { ++revision; busy = null; }
+      armed = false;
+      discardPlan(); paint();
+    },
+    inputChanged() {
+      if (!armed) return;
+      if (!busy && source && !source.current()) discardPlan();
+      if (!busy) paint();
+    },
+    refresh: paint,
+    isArmed: () => armed,
+    blocksSubmission: () => !!busy || !!plan || needsRefresh || countLimit() < 1,
+    isStarting: () => busy === 'start'
   };
 }

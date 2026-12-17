@@ -4144,5 +4144,12 @@
   "Schedule for later": "나중으로 예약",
   "Earliest start": "가장 이른 시작 시간",
   "View full plan": "전체 계획 보기",
-  "Plan a task and hand it to Instant workers.": "작업을 계획하고 Instant 워커에 맡깁니다."
+  "Plan a task and hand it to Instant workers.": "작업을 계획하고 Instant 워커에 맡깁니다.",
+  "Describe the task in the message box, then send it to create a plan.": "메시지 상자에 작업을 설명하고 전송하여 계획을 만드세요.",
+  "Task plan": "작업 계획",
+  "Prime summary (advisory)": "메인 에이전트 요약 (참고용)",
+  "Waiting for the Instant prime to summarize.": "Instant 메인 에이전트의 요약을 기다리는 중입니다.",
+  "The Instant prime summary is unavailable.": "Instant 메인 에이전트의 요약을 사용할 수 없습니다.",
+  "Instant prime + {0} workers": "Instant 메인 에이전트 + 워커 {0}개",
+  "Approval opens this chat with one setup message now. The scheduled time applies to worker tasks.": "승인하면 지금 이 채팅이 설정 메시지 하나와 함께 열립니다. 예약 시간은 워커 작업에만 적용됩니다."
 }

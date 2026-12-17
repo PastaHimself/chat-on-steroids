@@ -10,7 +10,7 @@ import {
   fileSilenceInput, deferSilenceInput, revokeSilenceInputs, pendingQueuedPickups, inputBeforeGoal, inputArgs, acknowledgeBrowserInput, cancelInput, claimBrowserInput, completeBrowserDecision, deliveryProof, enqueueInput, queuedInputOfferBlocker,
   failBrowserInput, listInputs, offerToolInput as offerToolInputBatch, acknowledgeToolInput, pendingBrowserInputs, requestBrowserDecision, resetInputForTests, configureInputDelivery,
   authorizeBrowserHelperRetry, pausedBrowserHelpers, hasEligibleToolInput, editQueuedInput, reorderQueuedInputs, setInputAutomation, authorizeBrowserInput, sessionInputPolicy, retryUnclaimedInput,
-  noteInputStartupError, fileRotationInput, failBranchInput, BRANCH_ERRORS, holdInputForSendCheck, ownUnsentTexts, noteInputHeld, withdrawOwnContinuesAfterStop, fileRotationContinueAfterStop
+  noteInputStartupError, ownInstantOpening, fileRotationInput, failBranchInput, BRANCH_ERRORS, holdInputForSendCheck, ownUnsentTexts, noteInputHeld, withdrawOwnContinuesAfterStop, fileRotationContinueAfterStop
 } from '../src/main/session/input.js';
 import type { InputArgs, InputEntry } from '../src/main/session/input.js';
 import { editReplacement } from '../src/main/session/edits.js';
@@ -94,6 +94,38 @@ afterEach(async () => {
   resetInputForTests();
   resetDurableForTests();
   await fs.rm(directory, { recursive: true, force: true });
+});
+
+describe('approved Instant native opening', () => {
+  it('uses the ordinary durable New Chat receipt and refuses an older extension', async () => {
+    const args = input({ sessionId: null, projectId: null, automation: 'off', model: 'gpt-6', reasoningEffort: 'none' });
+    const release = ownInstantOpening(args.id, () => true);
+    try {
+      expect(await enqueueInput(args, undefined, { instantOpening: true })).toMatchObject({
+        sessionId: args.id, opening: true, exactModel: true, instantOpening: true
+      });
+      expect(await claimBrowserInput(args.id, 'page', null, true)).toBeNull();
+      expect(await claimBrowserInput(args.id, 'page', null, true, true)).toMatchObject({
+        coreMention: false, model: 'gpt-6', reasoningEffort: 'none'
+      });
+      expect(await authorizeBrowserInput(args.id, 'page', null)).toBe(true);
+      expect(await acknowledgeBrowserInput(args.id, 'page', 'native-open-chat', 'native-message')).toBe(true);
+      expect(await listInputs()).toContainEqual(expect.objectContaining({
+        id: args.id, deliveredSessionId: args.id, conversationId: 'native-open-chat', state: 'sent'
+      }));
+    } finally { release(); }
+  });
+
+  it('does not claim or authorize a persisted Instant opening with a withdrawn local authority', async () => {
+    const args = input({ sessionId: null, projectId: null, automation: 'off', model: 'gpt-6', reasoningEffort: 'none' });
+    const release = ownInstantOpening(args.id, () => true);
+    try {
+      await enqueueInput(args, undefined, { instantOpening: true });
+      expect(await claimBrowserInput(args.id, 'page', null, true, true)).not.toBeNull();
+    } finally { release(); }
+    expect(await authorizeBrowserInput(args.id, 'page', null)).toBe(false);
+    expect(await claimBrowserInput(args.id, 'other-page', null, true, true)).toBeNull();
+  });
 });
 
 describe('durable user input ownership', () => {

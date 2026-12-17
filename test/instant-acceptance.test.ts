@@ -6,7 +6,8 @@ import { onTestFinished, expect, it, vi } from 'vitest';
 import { makeTempDir, removeTempDir } from './helpers.js';
 import type { InstantTask } from '../src/shared/instant-plan.js';
 
-const ask = vi.hoisted(() => vi.fn());
+const { ask, openChat } = vi.hoisted(() => ({ ask: vi.fn(), openChat: vi.fn() }));
+vi.mock('../src/main/instant-opening.js', () => ({ openInstantChat: openChat }));
 vi.mock('../src/main/session/input.js', async original => ({
   ...await original<typeof import('../src/main/session/input.js')>(), requestBrowserDecision: ask
 }));
@@ -73,6 +74,13 @@ async function setup(previous?: string) {
     models: [{ id: 'gpt-6', label: 'GPT-6', efforts: ['none', 'high'] }]
   })).toBe(true);
   ask.mockReset().mockResolvedValue(JSON.stringify({ action: 'continue', reply: JSON.stringify({ tasks }) }));
+  openChat.mockReset().mockImplementation(async (opening, current) => {
+    if (!current()) throw new Error('The approved Instant plan changed.');
+    const conversationId = 'c-new-' + opening.planId;
+    const { id: sessionId } = await sessions.createSession({ conversationId });
+    if (opening.projectId) await sessions.bindSessionProject(sessionId, opening.projectId);
+    return { sessionId, conversationId };
+  });
 
   async function draft(concurrency: number, conversationId = 'c-prime') {
     const { id: sessionId } = await sessions.createSession({ conversationId });
@@ -99,64 +107,58 @@ async function setup(previous?: string) {
   return { run, models, requestInstantPump, startInstantRuntime, broker, draft, join, finish, config, dir, durable, sessions };
 }
 
-it('plans from a blank composer without a chat, then only starts in the explicitly chosen main chat', async () => {
+it('uses the blank composer to open exactly one new chat only after approval', async () => {
   const { run, sessions, broker, durable } = await setup();
   const plan = await run.draft({ idea, concurrency: 1, sessionId: null, projectId: null });
   expect(plan.tasks).toEqual(tasks);
   expect(ask).toHaveBeenCalledOnce();
-  expect(ask.mock.calls[0]?.[2]).toMatchObject({ lifetime: 'temporary-planner', conversationId: null });
-  const conversationId = 'chosen-chat';
-  const { id: sessionId } = await sessions.createSession({ conversationId });
+  expect(openChat).not.toHaveBeenCalled();
+  await sessions.createSession({ conversationId: 'unrelated-main-chat' });
   const request = { planId: plan.planId, concurrency: 1 };
-  await expect(run.start(request)).rejects.toThrow(/choose a main/i); // even with just one candidate
-  await expect(run.start({ ...request, bind: { sessionId, conversationId: 'stale-chat' } })).rejects.toThrow(/changed/i);
-  await run.tick();
+  await expect(run.start({ ...request, bind: { sessionId: 'wrong-chat', conversationId: 'wrong-chat' } } as never)).rejects.toThrow();
   expect(await durable.readDurable('instant-runs')).toBeNull();
-  expect(broker.pendingWorkerSpawns()).toEqual([]);
-  const bind = { sessionId, conversationId };
-  const started = await run.start({ ...request, bind });
-  expect(started).toMatchObject({ sessionId, projectId: null, status: 'running' });
-  await expect(run.start({ ...request, bind })).rejects.toThrow(/expired/i);
+  const started = await run.start(request);
+  expect(started).toMatchObject({ projectId: null, status: 'running' });
+  expect(openChat).toHaveBeenCalledWith(expect.objectContaining({ planId: plan.planId, idea, model: 'gpt-6', projectId: null }), expect.any(Function));
+  await expect(run.start(request)).rejects.toThrow(/expired/i);
   await run.tick();
-  expect(broker.pendingWorkerSpawns().map(item => item.primeConversationId)).toEqual([conversationId]);
-  expect(ask).toHaveBeenCalledOnce();
+  expect(broker.pendingWorkerSpawns().map(item => item.primeConversationId)).toEqual(['c-new-' + plan.planId]);
+  expect(openChat).toHaveBeenCalledOnce();
 });
 
-it('rejects a project change in either direction and never lets Start supply the project or profile', async () => {
+it('refuses a New Chat scope change and never lets Start supply the project or profile', async () => {
   const { run, sessions, broker, config } = await setup();
-  const conversationId = 'project-chat';
-  const { id: sessionId } = await sessions.createSession({ conversationId });
-  const bind = { sessionId, conversationId };
   const projectId = crypto.randomUUID();
-  const blank = await run.draft({ idea, concurrency: 1, sessionId: null, projectId: null });
-  const project = await run.draft({ idea, concurrency: 1, sessionId: null, projectId });
-  const request = { planId: project.planId, concurrency: 1, bind };
-  await expect(run.start(request)).rejects.toThrow(/changed/i);
-  await sessions.bindSessionProject(sessionId, projectId);
-  await expect(run.start({ ...request, planId: blank.planId })).rejects.toThrow(/changed/i);
-  const spoofed = { ...bind, projectId, profileId: 'other' };
-  await expect(run.start({ ...request, bind: spoofed })).rejects.toThrow();
-  await sessions.moveSessionProject(sessionId, crypto.randomUUID());
-  await expect(run.start(request)).rejects.toThrow(/changed/i);
-  await sessions.moveSessionProject(sessionId, projectId);
-  await switchProfile(config);
+  const plan = await run.draft({ idea, concurrency: 1, sessionId: null, projectId });
+  const request = { planId: plan.planId, concurrency: 1 };
+  await expect(run.start({ ...request, projectId, profileId: 'other' } as never)).rejects.toThrow();
+  openChat.mockImplementationOnce(async () => {
+    const conversationId = 'wrong-project';
+    const { id: sessionId } = await sessions.createSession({ conversationId });
+    return { sessionId, conversationId };
+  });
+  await expect(run.start(request)).rejects.toThrow(/verified/i);
+  openChat.mockImplementationOnce(async () => {
+    const conversationId = 'right-project-wrong-profile';
+    const { id: sessionId } = await sessions.createSession({ conversationId });
+    await sessions.bindSessionProject(sessionId, projectId);
+    await switchProfile(config);
+    return { sessionId, conversationId };
+  });
   await expect(run.start(request)).rejects.toThrow(/changed/i);
   await run.tick();
   expect(broker.pendingWorkerSpawns()).toEqual([]);
 });
 
-it('keeps the selected project pinned after Start and pauses if the chosen chat moves before dispatch', async () => {
+it('keeps the approved project pinned after Start and pauses if the new chat moves before dispatch', async () => {
   const { run, sessions, broker } = await setup();
   const projectId = crypto.randomUUID();
   const { planId } = await run.draft({ idea, concurrency: 1, sessionId: null, projectId });
-  const conversationId = 'project-chat';
-  const { id: sessionId } = await sessions.createSession({ conversationId });
-  await sessions.bindSessionProject(sessionId, projectId);
-  const started = await run.start({ planId, concurrency: 1, bind: { sessionId, conversationId } });
-  expect(started).toMatchObject({ projectId, sessionId, status: 'running' });
-  await sessions.moveSessionProject(sessionId, null);
+  const started = await run.start({ planId, concurrency: 1 });
+  expect(started).toMatchObject({ projectId, status: 'running' });
+  await sessions.moveSessionProject(started.sessionId, null);
   await run.tick();
-  expect(await run.status(sessionId)).toMatchObject({ status: 'paused', stale: true, tasks: [] });
+  expect(await run.status(started.sessionId)).toMatchObject({ status: 'paused', stale: true, tasks: [] });
   expect(broker.pendingWorkerSpawns()).toEqual([]);
 });
 
@@ -171,7 +173,7 @@ it('discards a blank plan if the profile changes during planning', async () => {
   expect(broker.pendingWorkerSpawns()).toEqual([]);
 });
 
-it('rejects blocked, worker, helper and non-unique chats as deferred targets', async () => {
+it('rejects blocked, worker, helper and non-unique chats as opening receipts', async () => {
   const { run, sessions, broker } = await setup();
   const { setChatBlocked } = await import('../src/main/session/blocked-chats.js');
   const { planId } = await run.draft({ idea, concurrency: 1, sessionId: null, projectId: null });
@@ -182,7 +184,8 @@ it('rejects blocked, worker, helper and non-unique chats as deferred targets', a
     const { id: sessionId } = await sessions.createSession({ conversationId, origin });
     if (kind === 'duplicate') await sessions.createSession({ conversationId });
     if (kind === 'blocked') setChatBlocked(conversationId, true);
-    await expect(run.start({ planId, concurrency: 1, bind: { sessionId, conversationId } })).rejects.toThrow(/changed/i);
+    openChat.mockResolvedValueOnce({ sessionId, conversationId });
+    await expect(run.start({ planId, concurrency: 1 })).rejects.toThrow(/verified/i);
     expect(await run.status(sessionId)).toBeNull();
   }
   await run.tick();
@@ -194,15 +197,15 @@ it('does not retarget a chat-bound draft, replace an active run, or approve an e
   const { run, draft, broker, sessions } = await setup();
   const { plan, sessionId } = await draft(1);
   const other = await sessions.createSession({ conversationId: 'other-chat' });
-  const bind = { sessionId: other.id, conversationId: 'other-chat' };
   const request = { planId: plan.planId, concurrency: 1 };
-  await expect(run.start({ ...request, bind })).rejects.toThrow(/already belongs/i);
-  await run.start(request);
+  await expect(run.start({ ...request, bind: { sessionId: other.id, conversationId: 'other-chat' } } as never)).rejects.toThrow();
+  expect((await run.start(request)).sessionId).toBe(sessionId);
+  const next = await run.draft({ idea, concurrency: 1, sessionId, projectId: null });
+  await expect(run.start({ planId: next.planId, concurrency: 1 })).rejects.toThrow(/existing Instant run/i);
   const blank = await run.draft({ idea, concurrency: 1, sessionId: null, projectId: null });
-  const approve = { planId: blank.planId, concurrency: 1 };
-  await expect(run.start({ ...approve, bind: { sessionId, conversationId: 'c-prime' } })).rejects.toThrow(/existing Instant run/i);
   vi.setSystemTime(Date.now() + 30 * 60_000 + 1);
-  await expect(run.start({ ...approve, bind })).rejects.toThrow(/expired/i);
+  await expect(run.start({ planId: blank.planId, concurrency: 1 })).rejects.toThrow(/expired/i);
+  expect(openChat).not.toHaveBeenCalled();
   expect(broker.pendingWorkerSpawns()).toEqual([]);
 });
 
@@ -213,7 +216,7 @@ it('fans out only after approval, then sends one follow-up when both exact worke
   expect(ask).toHaveBeenCalledOnce();
   expect(ask.mock.calls[0]?.[0]).toContain(idea);
   expect(ask.mock.calls[0]?.[2]).toMatchObject({
-    model: 'gpt-6', reasoningEffort: 'high', lifetime: 'temporary-planner', exactModel: true
+    model: 'gpt-6', reasoningEffort: 'none', lifetime: 'temporary-planner', exactModel: true
   });
   expect(plan.tasks).toEqual(tasks);
   expect(broker.pendingWorkerSpawns()).toEqual([]);

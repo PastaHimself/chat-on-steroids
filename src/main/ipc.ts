@@ -3054,6 +3054,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
       return getConfig().sessions.record ? recordDeliveredInput(entry, anchorCommitted) : true;
     },
     prepareText: async (entry, limits, authored) => {
+      if (entry.instantOpening) return entry.text;
       const control = entry.conversationId ? goalSwitchFor(entry.conversationId) : getConfig().goal;
       const mode = entry.automation ?? (control.enabled ? control.mode : 'off');
       const text = mode === 'goal' && goalBackendFor('goal') === 'templates' && !entry.text.includes(GOAL_MARKER_INSTRUCTION)

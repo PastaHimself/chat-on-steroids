@@ -4229,5 +4229,13 @@
   "Schedule for later": "Sonrası için zamanla",
   "Earliest start": "En erken başlangıç",
   "View full plan": "Planın tamamını görüntüle",
-  "Plan a task and hand it to Instant workers.": "Bir görev planlayın ve Instant ajanlarına verin."
+  "Plan a task and hand it to Instant workers.": "Bir görev planlayın ve Instant ajanlarına verin.",
+  "Describe the task in the message box, then send it to create a plan.": "Görevi mesaj kutusuna yazın, ardından bir plan oluşturmak için gönderin.",
+  "Task plan": "Görev planı",
+  "Prime summary (advisory)": "Ana ajan özeti (tavsiye niteliğinde)",
+  "Waiting for the Instant prime to summarize.": "Instant ana ajanının özeti bekleniyor.",
+  "The Instant prime summary is unavailable.": "Instant ana ajanının özeti kullanılamıyor.",
+  "Instant prime + {0} workers": "Instant ana ajanı + {0} çalışan ajan",
+  "Instant prime + {0} workers|one": "Instant ana ajanı + {0} çalışan ajan",
+  "Approval opens this chat with one setup message now. The scheduled time applies to worker tasks.": "Onay, bu sohbeti şimdi bir başlangıç mesajıyla açar. Zamanlama çalışan ajanların görevleri için geçerlidir."
 }

@@ -4399,5 +4399,15 @@
   "Schedule for later": "Запланировать на потом",
   "Earliest start": "Самое раннее время запуска",
   "View full plan": "Показать весь план",
-  "Plan a task and hand it to Instant workers.": "Составьте план задачи и передайте её агентам Instant."
+  "Plan a task and hand it to Instant workers.": "Составьте план задачи и передайте её агентам Instant.",
+  "Describe the task in the message box, then send it to create a plan.": "Опишите задачу в поле сообщения и отправьте её, чтобы создать план.",
+  "Task plan": "План задач",
+  "Prime summary (advisory)": "Сводка ведущего агента (справочно)",
+  "Waiting for the Instant prime to summarize.": "Ожидание сводки ведущего агента Instant.",
+  "The Instant prime summary is unavailable.": "Сводка ведущего агента Instant недоступна.",
+  "Instant prime + {0} workers": "Ведущий агент Instant + {0} исполнителей",
+  "Instant prime + {0} workers|one": "Ведущий агент Instant + {0} исполнитель",
+  "Instant prime + {0} workers|few": "Ведущий агент Instant + {0} исполнителя",
+  "Instant prime + {0} workers|many": "Ведущий агент Instant + {0} исполнителей",
+  "Approval opens this chat with one setup message now. The scheduled time applies to worker tasks.": "Подтверждение сразу откроет этот чат одним начальным сообщением. Запланированное время относится к задачам исполнителей."
 }

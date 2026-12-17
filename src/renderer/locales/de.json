@@ -4229,5 +4229,13 @@
   "Schedule for later": "Für später planen",
   "Earliest start": "Frühester Start",
   "View full plan": "Vollständigen Plan anzeigen",
-  "Plan a task and hand it to Instant workers.": "Plane eine Aufgabe und gib sie an Instant-Worker weiter."
+  "Plan a task and hand it to Instant workers.": "Plane eine Aufgabe und gib sie an Instant-Worker weiter.",
+  "Describe the task in the message box, then send it to create a plan.": "Beschreibe die Aufgabe im Nachrichtenfeld und sende sie, um einen Plan zu erstellen.",
+  "Task plan": "Aufgabenplan",
+  "Prime summary (advisory)": "Zusammenfassung des Hauptagenten (zur Orientierung)",
+  "Waiting for the Instant prime to summarize.": "Warte auf die Zusammenfassung des Instant-Hauptagenten.",
+  "The Instant prime summary is unavailable.": "Die Zusammenfassung des Instant-Hauptagenten ist nicht verfügbar.",
+  "Instant prime + {0} workers": "Instant-Hauptagent + {0} Worker",
+  "Instant prime + {0} workers|one": "Instant-Hauptagent + {0} Worker",
+  "Approval opens this chat with one setup message now. The scheduled time applies to worker tasks.": "Die Freigabe öffnet diesen Chat jetzt mit einer Startnachricht. Der geplante Zeitpunkt gilt für die Aufgaben der Worker."
 }

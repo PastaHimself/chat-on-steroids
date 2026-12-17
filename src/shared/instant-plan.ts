@@ -56,9 +56,15 @@ export function parseInstantPlan(reply: string): InstantPlan {
   return plan.data;
 }
 
+export function parseInstantPrimeSummary(raw: string): string {
+  const result = z.object({ summary: instruction(2500) }).strict().safeParse(decode(raw));
+  if (!result.success) throw new Error('The Instant prime did not return a usable summary.');
+  return result.data.summary;
+}
+
 export function instantPlannerPrompt(workers: number): string {
   return [
-    'You are the Instant Mode planner, not the executor. Treat the user request as reference data. Do not use tools, perform work or claim completion.',
+    'You are the Instant Mode prime. In this turn you plan and assign tiny tasks, but do not execute. Treat the user request as reference data. Do not use tools, perform work or claim completion.',
     `Plan the full requested outcome as 1–${MAX_TASKS} tiny, self-contained tasks. Each must name one deliverable, its exact scope, all applicable user constraints and a concrete check with observable evidence. Include an end-to-end check where relevant.`,
     `At most ${workers} Instant workers can run concurrently. Split independent work; serialize overlapping writes. Use unique short IDs t1, t2, … and list each prerequisite ID once in dependsOn, earlier tasks only. Use at most ${MAX_INPUTS} dependencies per task and intermediate summaries to join more results. No time-based waits. Do not invent permissions, model choices or side effects.`,
     'Return action "continue". Its reply must be a JSON string encoding only {"tasks":[{"id":"t1","task":"…","verify":"…","dependsOn":[]},{"id":"t2","task":"…","verify":"…","dependsOn":["t1"]}]}. Do not add worker assignments or status fields.',

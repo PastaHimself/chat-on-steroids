@@ -1,10 +1,10 @@
-import type { ChatModelCatalog } from '../shared/chat-models.js';
+import { instantWorkerModel } from '../shared/instant-model.js';
 import type { InstantTask } from '../shared/instant-plan.js';
 import type { AgentInfo } from '../shared/session.js';
 import { workerBrief } from '../shared/worker-brief.js';
 import { spawnAgentWorkers } from './agent-admission.js';
 import {
-  clearAgent, isModelSlug, isWorkerConversation, MAX_MESSAGE_CHARS, occupiesSlot,
+  clearAgent, isWorkerConversation, MAX_MESSAGE_CHARS, occupiesSlot,
   persistAgentAuthorityNow, requestWorkerBootstraps, swarmStateForCaller, workerPrimeOwner
 } from './agents.js';
 import { getChatModels } from './chat-models.js';
@@ -34,15 +34,7 @@ export interface InstantWorkerJob {
 export type InstantWorkerRef = { runId: string; workerId: string };
 type Outcome = { status: 'running' } | { status: 'done' | 'blocked'; result: string };
 
-/** No guessing from labels or unpublished slugs. The browser independently requires the
- * same native family and Instant setting at Send; this does not control server-side routing. */
-export function instantWorkerModel(catalog: ChatModelCatalog, requested?: string): string | null {
-  if (catalog.state !== 'ready' || catalog.error || catalog.waiting || !catalog.observedAt ||
-      !Number.isFinite(catalog.observedAt) || catalog.observedAt <= 0 || catalog.observedAt > Date.now()) return null;
-  return catalog.models.find(model => (requested === undefined || model.id === requested) &&
-    isModelSlug(model.id) && model.efforts.includes('none') &&
-    catalog.models.filter(other => other.id === model.id || other.aliases?.includes(model.id)).length === 1)?.id ?? null;
-}
+export { instantWorkerModel } from '../shared/instant-model.js';
 
 function assignment(job: InstantWorkerJob) {
   const { task, assignmentId } = job;

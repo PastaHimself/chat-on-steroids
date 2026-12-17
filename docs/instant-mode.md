@@ -1,36 +1,43 @@
 # Instant Mode
 
-Open **Normal → Instant** in the composer, or type `/instant`. Write what you
-want done, then choose **Create plan**. The reasoning model splits the work
-into small tasks. No worker starts while you are drafting or reviewing.
+Choose **Normal → Instant** in the regular composer, or type `/instant` with
+your idea. Type into the usual message box and use **Create plan**. The verified
+Instant model acts as the prime and splits the work into small tasks. No worker
+starts while you are drafting or reviewing.
 
 ## Start the work
 
-- Check **Next scheduled message** to see what the first worker will be asked
-  to do. Open **View full plan** to see the other tasks and their checks.
-- If you started from the blank screen, select an existing main chat **after**
-  planning. Instant won’t send a starter message or guess which chat to use.
-- Choose **Approve and start**, or expand **Schedule for later** to set the
-  earliest start in the next 24 hours. Keep the desktop app and paired browser
-  available. This is not a guaranteed send time or a recurring schedule.
-- Open the **Instant** status row to see the next queued assignment. If it
-  depends on earlier tasks, it waits until they pass. Some checks need your
-  approval; automatic JSON checks only check the format, not the facts.
+- **Next scheduled message**, the task plan, and run controls stay in the
+  chat, alongside the composer. The app does not open a dialog or ask you
+  to pick another chat.
+- **Approve and start** uses the chat you are in. On the New Chat screen, the
+  same approval sends one brief setup message to open that chat in the selected
+  project. Workers wait for the exact native receipt. If receipt is uncertain,
+  no tasks start, and the same setup message is not resent.
+- **Schedule for later** sets the earliest worker start in the next 24 hours.
+  The desktop app and paired browser must be available. The first setup message
+  in New Chat is not delayed; there is no recurring schedule.
+- A dependent task waits until prerequisites pass. Some checks require your
+  approval. Automatic JSON checks validate the format, not the facts. The
+  prime can summarize finished results; its summary does not verify actions
+  or approve new work.
 
 ## Settings
 
-- **Settings → Workers → Maximum Instant workers** controls how many Instant
-  workers can run at once. The default is two. Existing worker and chat limits
-  still apply. The limit is not the total number of tasks in a plan.
-- Under **Settings → Goal & Loop**, select a reasoning model for planning. Your
-  ChatGPT model picker also needs to offer an Instant model.
-- Enable **Sub-agents** under **Workspace → Permissions**, and use the matching
-  desktop build and browser extension. Instant does not run in worker or helper
-  chats, with app-wide read-only mode, or with isolated worker worktrees.
+- **Settings → Workers → Maximum Instant workers** controls the number of
+  simultaneous Instant workers. The default is two workers plus one prime.
+  Worker, chats-at-once and capacity limits still apply.
+- Enable **Sub-agents** under **Workspace → Permissions** and use the matching
+  desktop build and browser extension. Refresh the model list if it cannot
+  confirm Instant. The prime does not borrow the separate Goal & Loop helper
+  setting or fall back to a reasoning model.
+- Instant does not run in worker or helper chats, in app-wide read-only mode,
+  or with isolated worker worktrees.
 
 **Pause** holds new assignments. **Cancel** also blocks sends not yet authorized.
 An already authorized send can finish; cancelling does not undo work. The queue
 does not resend an assignment when delivery is uncertain.
 
-Instant uses normal account limits. Lower usage, lower cost and faster
-completion are not guaranteed. The offline checks do not prove live delivery.
+ChatGPT controls availability and routing. Selecting its Instant lane does not
+guarantee zero allowance use, lower cost, or faster delivery. Offline tests do
+not establish signed-in behavior on every ChatGPT layout.

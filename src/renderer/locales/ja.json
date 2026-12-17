@@ -4144,5 +4144,12 @@
   "Schedule for later": "後で実行するように予約",
   "Earliest start": "最も早い開始日時",
   "View full plan": "プラン全体を表示",
-  "Plan a task and hand it to Instant workers.": "タスクを計画して、Instant ワーカーに割り当てます。"
+  "Plan a task and hand it to Instant workers.": "タスクを計画して、Instant ワーカーに割り当てます。",
+  "Describe the task in the message box, then send it to create a plan.": "メッセージ欄にタスクを入力して送信すると、計画を作成します。",
+  "Task plan": "タスク計画",
+  "Prime summary (advisory)": "メインエージェントの要約（参考）",
+  "Waiting for the Instant prime to summarize.": "Instant のメインエージェントによる要約を待っています。",
+  "The Instant prime summary is unavailable.": "Instant のメインエージェントによる要約は利用できません。",
+  "Instant prime + {0} workers": "Instant のメインエージェント + ワーカー {0} 人",
+  "Approval opens this chat with one setup message now. The scheduled time applies to worker tasks.": "承認すると準備メッセージを 1 件送ってこのチャットを開きます。設定した時刻はワーカーのタスクに適用されます。"
 }

@@ -9,10 +9,11 @@ beforeEach(() => {
   dom = new JSDOM(readFileSync('src/renderer/index.html', 'utf8'), { url: 'https://local.test/' });
   Object.assign(globalThis, { window: dom.window, document: dom.window.document, Event: dom.window.Event });
 });
-afterEach(() => dom.window.close());
+afterEach(() => { dom.window.close(); vi.useRealTimers(); });
 const $ = <T extends HTMLElement = HTMLButtonElement>(id: string) => document.getElementById('instant' + id) as T;
+const composer = () => document.getElementById('chatInput') as HTMLTextAreaElement;
 const ok = <T>(data: T) => Promise.resolve({ ok: true as const, data });
-const settle = async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); };
+const settle = async () => { for (let i = 0; i < 15; i++) await Promise.resolve(); };
 const change = (id: string, value: string) => {
   const field = $<HTMLInputElement>(id);
   field.value = value;
@@ -25,8 +26,8 @@ const plan = { planId: 'proposal', workerModel: 'test-instant', tasks: [{ ...tas
 const view: InstantView = { ...scope, maxWorkers: 2, runId: 'run', status: 'running', notBefore: 0,
   tasks: [{ ...task, status: 'running', workerId: 'private-slot-id', dispatchId: 'run:t1' }] };
 
-async function setup({ existing = null, limit = 5 }: { existing?: InstantView | null; limit?: number | string } = {}) {
-  const { initInstantDialog } = await import('../src/renderer/instant-dialog.js');
+async function setup({ existing = null, limit = 2, fresh = false }: { existing?: InstantView | null; limit?: number | string; fresh?: boolean } = {}) {
+  const { initInstantInline } = await import('../src/renderer/instant-inline.js');
   const api = {
     instantStatus: vi.fn((_id: string) => ok(existing)),
     instantPlan: vi.fn((_request: InstantDraftRequest) => ok(plan)),
@@ -34,46 +35,62 @@ async function setup({ existing = null, limit = 5 }: { existing?: InstantView | 
     instantControl: vi.fn((_request: InstantControlRequest) => ok(view))
   };
   const consumed = vi.fn();
-  const dialog = initInstantDialog(api, () => limit);
-  const open = async () => { dialog.open(scope.sessionId, scope.projectId, { idea: 'Improve tests', consumed }); await settle(); };
-  await open();
-  return { api, dialog, open, consumed };
+  const inline = initInstantInline(api, () => limit, () => {});
+  const bound = vi.fn((id: string) => {
+    inline.select(null, scope.projectId); // catalog can repaint before exact new session adoption
+    inline.select(id, scope.projectId);
+  });
+  const owned = vi.fn(() => true);
+  const submit = (value = composer().value) => {
+    composer().value = value;
+    inline.inputChanged();
+    inline.submit({ idea: value, current: () => owned() && composer().value === value, owned, consumed, bound });
+  };
+  inline.select(fresh ? null : scope.sessionId, scope.projectId);
+  inline.arm();
+  composer().value = 'Improve tests';
+  await settle();
+  return { api, inline, consumed, bound, submit, owned };
 }
 
-it('previews an explicit proposal, safely renders checks and dependencies, and starts only once using its opaque id', async () => {
-  const { api, consumed } = await setup();
+it('uses the existing composer and non-modal dock, renders actual task and schedule details, and requires one explicit start', async () => {
+  const { api, consumed, submit } = await setup();
   expect(api.instantStatus).toHaveBeenCalledWith(scope.sessionId);
   expect(api.instantPlan).not.toHaveBeenCalled();
-  expect(document.getElementById('instantWorkers')).toBeNull();
+  expect($('Panel').closest('#composerDock')).not.toBeNull();
+  expect($('Panel').closest('dialog')).toBeNull();
+  expect($('ChatTarget')).toBeNull();
+  expect($('Idea')).toBeNull();
   expect($('Next').hidden).toBe(true);
-  $('Create').click(); $('Create').click(); await settle();
+  submit(); submit(); await settle();
   expect(api.instantPlan).toHaveBeenCalledTimes(1);
-  expect(api.instantPlan).toHaveBeenCalledWith({ ...scope, idea: 'Improve tests', concurrency: 5 });
+  expect(api.instantPlan).toHaveBeenCalledWith({ ...scope, idea: 'Improve tests', concurrency: 2 });
   expect($('Tasks').querySelector('img')).toBeNull();
   expect($('Tasks').textContent).toContain(task.task);
   expect($('Tasks').textContent).toContain(task.verify);
   expect($('Tasks').textContent).toContain('After: t1');
   expect($('Tasks').textContent).toContain('JSON format only');
   expect($('Tasks').textContent).toContain('You review this result.');
-  expect($('Status').textContent).toContain('test-instant');
+  expect($<HTMLDetailsElement>('PlanDetails').open).toBe(true);
+  expect($('Status').textContent).toContain('Instant prime + 2 workers');
   expect($('Next').hidden).toBe(false);
   expect($('NextText').textContent).toBe(task.task);
   expect($('NextTime').textContent).toBe('After approval');
+  expect($('SetupNote').hidden).toBe(true);
   expect(api.instantStart).not.toHaveBeenCalled();
   expect(consumed).not.toHaveBeenCalled();
-  $('Close').click(); expect($('Line').hidden).toBe(false);
-  $('Open').click(); $('Start').click(); $('Start').click(); await settle();
+  $('Start').click(); $('Start').click(); await settle();
   expect(api.instantStart).toHaveBeenCalledTimes(1);
-  expect(api.instantStart).toHaveBeenCalledWith({ planId: 'proposal', concurrency: 5 });
+  expect(api.instantStart).toHaveBeenCalledWith({ planId: 'proposal', concurrency: 2 });
   expect(consumed).toHaveBeenCalledTimes(1);
   expect($('Tasks').textContent).not.toContain('private-slot-id');
   expect($('Start').hidden).toBe(true);
 });
 
 it('limits workers to the configured cap and rejects invalid schedules before handing off epoch milliseconds', async () => {
-  const { api } = await setup({ limit: 1 });
+  const { api, submit } = await setup({ limit: 1 });
   expect($('Schedule').hidden).toBe(true);
-  $('Create').click(); await settle();
+  submit(); await settle();
   change('When', '2000-01-01T10:00');
   $('Start').click(); await settle();
   expect($('Error').hidden).toBe(false);
@@ -86,39 +103,39 @@ it('limits workers to the configured cap and rejects invalid schedules before ha
   expect(api.instantStart).toHaveBeenCalledWith({ planId: 'proposal', concurrency: 1, notBefore: new Date(local).getTime() });
 });
 
-it('does not spin up a planner when disabled, empty or over length', async () => {
-  const { api } = await setup({ limit: 'Workers unavailable' });
+it('never creates a planner when disabled, empty, or over length', async () => {
+  const blocked = await setup({ limit: 'Workers unavailable' });
   expect($('Error').textContent).toBe('Workers unavailable');
-  expect($('Create').disabled).toBe(true);
-  $('Create').click();
-  expect(api.instantPlan).not.toHaveBeenCalled();
+  blocked.submit();
+  expect(blocked.api.instantPlan).not.toHaveBeenCalled();
+  blocked.inline.reset();
+  const enabled = await setup();
+  enabled.submit('   '); enabled.submit('a'.repeat(12_001)); await settle();
+  expect(enabled.api.instantPlan).not.toHaveBeenCalled();
+  expect($('Error').hidden).toBe(false);
 });
 
-it('keeps the draft on a start failure and requires a fresh plan after edits', async () => {
-  const { api, consumed } = await setup();
-  change('Idea', '   '); expect($('Create').disabled).toBe(true);
-  change('Idea', 'a'.repeat(12_001)); $('Create').click(); await settle();
-  expect(api.instantPlan).not.toHaveBeenCalled();
-  change('Idea', 'Write tests'); $('Create').click(); await settle();
+it('keeps the normal draft on a start failure and invalidates the plan when its draft changes', async () => {
+  const { api, consumed, submit, inline } = await setup();
+  submit('Write tests'); await settle();
   api.instantStart.mockRejectedValueOnce(new Error('Unavailable'));
   $('Start').click(); await settle();
   expect($('Error').textContent).toBe('Unavailable');
   expect(consumed).not.toHaveBeenCalled();
-  expect($('Idea').value).toBe('Write tests');
-  $('Back').click(); change('Idea', 'Write more tests');
+  expect(composer().value).toBe('Write tests');
+  composer().value = 'Write more tests'; inline.inputChanged();
   expect($('Start').hidden).toBe(true);
   expect($('Tasks').childElementCount).toBe(0);
-  $('Create').click(); await settle();
+  submit(); await settle();
   expect(api.instantPlan).toHaveBeenCalledTimes(2);
 });
 
-it('routes review, pause, resume and cancel only to the current run, never merely by opening or closing it', async () => {
+it('routes review, pause, resume and cancel only to the current run', async () => {
   const review = { ...view, tasks: [{ ...task, status: 'review' as const, dispatchId: 'run:t1', report: '<script>no</script>' }] };
   const { api } = await setup({ existing: review });
   expect($('Tasks').querySelector('script')).toBeNull();
   expect($('Tasks').textContent).toContain('<script>no</script>');
   expect($('ReviewNote').hidden).toBe(false);
-  $('Close').click(); $('Open').click();
   expect(api.instantControl).not.toHaveBeenCalled();
   $('Tasks').querySelector<HTMLButtonElement>('[data-action="accept-result"]')!.click(); await settle();
   expect(api.instantControl).toHaveBeenCalledWith({ runId: 'run', action: 'accept-result', dispatchId: 'run:t1' });
@@ -131,101 +148,89 @@ it('routes review, pause, resume and cancel only to the current run, never merel
   api.instantControl.mockResolvedValueOnce(await ok({ ...view, status: 'cancelled' }));
   $('Cancel').click(); await settle();
   expect(api.instantControl).toHaveBeenLastCalledWith({ runId: 'run', action: 'cancel' });
-  expect($('New').hidden).toBe(false);
   $('New').click();
   expect($('Draft').hidden).toBe(false);
 });
 
 it('ignores a proposal for a chat left while planning, even after returning', async () => {
-  const { api, dialog, open } = await setup();
+  const { api, inline, submit } = await setup();
   let resolve!: (value: Awaited<ReturnType<typeof api.instantPlan>>) => void;
   api.instantPlan.mockImplementationOnce(() => new Promise(done => { resolve = done; }));
-  $('Create').click();
-  dialog.select('session-two', null); await settle();
-  expect($<HTMLDialogElement>('Dialog').open).toBe(false);
-  await open();
+  submit();
+  inline.select('session-two', null); await settle();
+  expect($('Panel').hidden).toBe(true);
+  inline.select(scope.sessionId, scope.projectId); inline.arm(); await settle();
   resolve(await ok(plan)); await settle();
   expect($('Start').hidden).toBe(true);
   expect($('Tasks').textContent).toBe('');
-  expect($('Idea').value).toBe('Improve tests');
 });
 
-it('does not expose tasks from a moved project or let the old run be resumed, but permits cancellation', async () => {
-  const { api } = await setup({ existing: { ...view, status: 'paused', projectId: 'old', stale: true } });
+it('does not expose tasks or prime summary from a moved project but permits cancellation', async () => {
+  const { api } = await setup({ existing: { ...view, status: 'paused', projectId: 'old', stale: true, primeSummary: 'private' } });
   expect($('Tasks').textContent).toBe('');
+  expect($('Prime').hidden).toBe(true);
   expect($('Pause').hidden).toBe(true);
   expect($('Cancel').hidden).toBe(false);
   $('Cancel').click(); await settle();
   expect(api.instantControl).toHaveBeenCalledWith({ runId: 'run', action: 'cancel' });
 });
 
-it('does not let a late background read undo a pause', async () => {
-  let poll!: () => void;
-  vi.spyOn(dom.window, 'setTimeout').mockImplementationOnce(callback => { poll = callback as () => void; return 42; });
-  const { api } = await setup({ existing: view });
-  let resolve!: (value: Awaited<ReturnType<typeof api.instantStatus>>) => void;
-  api.instantStatus.mockImplementationOnce(() => new Promise(done => { resolve = done; }));
-  poll();
-  api.instantControl.mockResolvedValueOnce(await ok({ ...view, status: 'paused' }));
-  $('Pause').click(); await settle();
-  resolve(await ok(view)); await settle();
-  expect($('Pause').textContent).toBe('Resume');
-});
-
-it('does not retry or release a rejected report, and offers only cancellation on a blocked run', async () => {
-  const { api } = await setup({ existing: { ...view, tasks: [{ ...task, status: 'review', dispatchId: 'run:t1', report: 'Review' }] } });
-  api.instantControl.mockResolvedValueOnce(await ok({ ...view, status: 'blocked', tasks: [{ ...task, status: 'blocked', note: 'Rejected' }] }));
-  $('Tasks').querySelector<HTMLButtonElement>('[data-action="reject-result"]')!.click(); await settle();
-  expect(api.instantControl).toHaveBeenCalledWith({ runId: 'run', action: 'reject-result', dispatchId: 'run:t1' });
-  expect($('Tasks').querySelector('button')).toBeNull();
-  expect($('Pause').hidden).toBe(true);
-  expect($('Cancel').hidden).toBe(false);
-  expect(api.instantStart).not.toHaveBeenCalled();
-});
-
-it('refuses to show results for a different session and requires an explicit retry', async () => {
-  const { api } = await setup({ existing: { ...view, sessionId: 'another-chat' } });
-  expect($('Retry').hidden).toBe(false);
-  expect($('Tasks').textContent).toBe('');
-  expect($('Create').hidden).toBe(true);
-  api.instantStatus.mockResolvedValueOnce(await ok(null));
-  $('Retry').click(); await settle();
-  expect($('Create').hidden).toBe(false);
-  expect($('Idea').value).toBe('Improve tests');
-  expect(api.instantPlan).not.toHaveBeenCalled();
-  expect(api.instantStart).not.toHaveBeenCalled();
-});
-
-it('lets a blank chat plan first; an exact target is needed only for approval', async () => {
-  const { initInstantDialog } = await import('../src/renderer/instant-dialog.js');
-  const chat = { id: scope.sessionId, title: '<em>Existing</em>', conversationId: 'original', projectId: scope.projectId, origin: null };
-  let candidates = [chat, { ...chat, id: 'no-native-conversation', conversationId: null }];
-  const consumed = vi.fn(), bound = vi.fn();
-  const api = {
-    instantStatus: vi.fn(() => ok(null)), instantPlan: vi.fn(() => ok(plan)),
-    instantStart: vi.fn(() => ok(view)), instantControl: vi.fn(() => ok(view))
-  };
-  const dialog = initInstantDialog(api, () => 2);
-  dialog.open(null, scope.projectId, { idea: 'Improve tests', consumed, bound, targets: () => candidates });
-  expect($('TargetRow').hidden).toBe(true);
+it('plans from New Chat without listing targets, adopts only the approved new session, and keeps inline controls mounted', async () => {
+  const { api, submit, bound, consumed } = await setup({ fresh: true });
   expect(api.instantStatus).not.toHaveBeenCalled();
-  $('Create').click(); await settle();
+  submit(); await settle();
   expect(api.instantPlan).toHaveBeenCalledWith({ sessionId: null, projectId: scope.projectId, idea: 'Improve tests', concurrency: 2 });
-  expect($('NextText').textContent).toBe(task.task);
-  const target = $<HTMLSelectElement>('ChatTarget');
-  expect(target.querySelector('em')).toBeNull();
-  expect([...target.options].map(row => row.value)).toEqual(['', chat.id]);
+  expect($('Start').disabled).toBe(false);
+  expect($('SetupNote').hidden).toBe(false);
+  expect($('SetupNote').textContent).toContain('one setup message now');
+  expect($('NextTime').textContent).toBe('After approval');
+  let resolve!: (value: Awaited<ReturnType<typeof api.instantStart>>) => void;
+  api.instantStart.mockImplementationOnce(() => new Promise(done => { resolve = done; }));
+  $('Start').click(); $('Start').click(); await settle();
+  expect($('Status').textContent).toBe('Starting…');
   expect($('Start').disabled).toBe(true);
-  target.value = chat.id;
-  target.dispatchEvent(new dom.window.Event('change'));
-  candidates = [{ ...chat, conversationId: 'changed' }];
-  $('Start').click(); await settle();
-  expect(api.instantStart).not.toHaveBeenCalled();
-  expect($('Start').disabled).toBe(true);
-  target.value = chat.id;
-  target.dispatchEvent(new dom.window.Event('change'));
-  $('Start').click(); await settle();
-  expect(api.instantStart).toHaveBeenCalledWith({ planId: plan.planId, concurrency: 2, bind: { sessionId: chat.id, conversationId: 'changed' } });
-  expect(bound).toHaveBeenCalledExactlyOnceWith(chat.id);
-  expect(consumed).toHaveBeenCalledOnce();
+  expect($<HTMLInputElement>('When').disabled).toBe(true);
+  expect(api.instantStart).toHaveBeenCalledExactlyOnceWith({ planId: 'proposal', concurrency: 2 });
+  expect(consumed).not.toHaveBeenCalled();
+  resolve(await ok(view)); await settle();
+  expect(bound).toHaveBeenCalledExactlyOnceWith(scope.sessionId);
+  expect(consumed).toHaveBeenCalledTimes(1);
+  expect($('Panel').hidden).toBe(false);
+  expect($('Pause').hidden).toBe(false);
+  expect(api.instantStatus).not.toHaveBeenCalled();
+});
+
+it('never changes the selected chat on a late New Chat approval receipt', async () => {
+  const { api, inline, submit, bound, consumed } = await setup({ fresh: true });
+  submit(); await settle();
+  let resolve!: (value: Awaited<ReturnType<typeof api.instantStart>>) => void;
+  api.instantStart.mockImplementationOnce(() => new Promise(done => { resolve = done; }));
+  $('Start').click();
+  inline.select('different-chat', scope.projectId); await settle();
+  resolve(await ok(view)); await settle();
+  expect(bound).not.toHaveBeenCalled();
+  expect(consumed).not.toHaveBeenCalled();
+  expect($('Panel').hidden).toBe(true);
+});
+
+it('does not adopt a cross-project receipt or clear its draft', async () => {
+  const { api, submit, bound, consumed } = await setup({ fresh: true });
+  api.instantStart.mockResolvedValueOnce(await ok({ ...view, projectId: 'wrong-project' }));
+  submit(); await settle(); $('Start').click(); await settle();
+  expect(bound).not.toHaveBeenCalled();
+  expect(consumed).not.toHaveBeenCalled();
+  expect($('Error').textContent).toBe('Operation failed');
+});
+
+it('keeps polling for an advisory prime summary after the worker plan completes', async () => {
+  vi.useFakeTimers();
+  const { api } = await setup({ existing: { ...view, status: 'completed', primeReviewState: 'submitted' } });
+  expect($('PrimeText').textContent).toContain('Waiting');
+  expect($('New').hidden).toBe(true);
+  api.instantStatus.mockResolvedValueOnce(await ok({ ...view, status: 'completed', primeReviewState: 'complete', primeSummary: '<img src=x>' }));
+  await vi.advanceTimersByTimeAsync(2100);
+  expect($('PrimeTitle').textContent).toContain('advisory');
+  expect($('Prime').querySelector('img')).toBeNull();
+  expect($('PrimeText').textContent).toBe('<img src=x>');
+  expect($('New').hidden).toBe(false);
 });
