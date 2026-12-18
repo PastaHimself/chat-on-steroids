@@ -221,6 +221,29 @@ it('gives a fresh correction attempt read-only broker authority, even for a plai
   expect(instantWorkerOutcome(job, retry).status).toBe('running');
 });
 
+it.each(['plain', 'json-object'] as const)('matches a correction to the same parsed %s report accepted at completion', async format => {
+  if (format === 'json-object') job.task = { ...job.task, resultFormat: 'json-object' };
+  const priorRef = await dispatch();
+  expect(broker.bindConversation(priorRef.workerId, 'initial-worker', priorRef.runId)).toBe(true);
+  const changes = format === 'json-object' ? '{"heading":"README"}' : 'Read the README heading.';
+  const priorReport = [
+    'Here is the completed work:',
+    'RESULT: INSTANT_DONE approved:check',
+    'VALIDATION: Confirmed the heading.',
+    `CHANGES: ${changes}`,
+    'BLOCKERS: none'
+  ].join('\n');
+  broker.finishAgent({ conversationId: 'initial-worker' }, priorReport);
+  const outcome = instantWorkerOutcome(job, priorRef);
+  expect(outcome).toEqual({ status: 'done', result: format === 'json-object' ? changes : priorReport });
+  job = { ...job, assignmentId: 'approved_r1:check', correction: {
+    attempt: 1, feedback: 'Clarify the evidence.', priorReport: outcome.status === 'done' ? outcome.result : '', priorRef
+  } };
+  await expect(dispatchInstantWorker({ ...job, correction: { ...job.correction!, priorReport: 'Fabricated.' } }, () => true))
+    .rejects.toThrow('previous confirmed worker report');
+  await expect(dispatch()).resolves.toMatchObject({ workerId: expect.any(String), runId: expect.any(String) });
+});
+
 it.each(['INSTANT_BLOCKED', 'INSTANT_DONE'] as const)('retains the actual blocker or fits an overlong %s browser report without inventing success', async marker => {
   const ref = await dispatch();
   expect(broker.bindConversation(ref.workerId, 'oversize-worker', ref.runId)).toBe(true);

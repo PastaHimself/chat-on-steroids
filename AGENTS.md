@@ -1813,6 +1813,9 @@ still match exactly. Queue evidence limit is 8,000 chars (was 4,000); notes are 
 `fitInstantTerminalReport` keeps a long `INSTANT_DONE` report's DONE status — CHANGES is
 truncated with a pointer to the worker chat while VALIDATION and BLOCKERS are preserved —
 instead of converting it to BLOCKED. Long `INSTANT_BLOCKED` reports keep their actual blocker.
+Correction admission checks the same parsed, assignment-bound report as worker completion;
+for JSON tasks it matches the parsed CHANGES value, and otherwise the complete redacted report.
+The exact prior worker allocation and ownership must still match before a correction is sent.
 
 **Intent:** the user can send, correct, schedule and inspect work without losing authored text
 or duplicating a message after an ambiguous browser outcome. One outbox owns all delivery.

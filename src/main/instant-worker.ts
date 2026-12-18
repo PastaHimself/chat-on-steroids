@@ -146,8 +146,10 @@ function correctionSourceMatches(job: InstantWorkerJob): boolean {
   if (!owner.owned || owner.primeConversationId !== job.conversationId || owner.runId !== prior.runId ||
       owner.setupProfileId !== job.profileId) return false;
   const report = redactSecretText(prior.result).replace(/\r\n/g, '\n').trim();
-  if (!report.startsWith(`RESULT: INSTANT_DONE ${priorAssignment}\n`)) return false;
-  return (job.task.resultFormat === 'json-object' ? report.split('\n')[1]?.slice('CHANGES: '.length).trim() : report) === correction.priorReport;
+  if (prior.result.length >= MAX_MESSAGE_CHARS) return false;
+  const parsed = parseInstantReport(report, priorAssignment);
+  if (parsed.kind !== 'done') return false;
+  return (job.task.resultFormat === 'json-object' ? parsed.changes : report) === correction.priorReport;
 }
 
 export async function dispatchInstantWorker(job: InstantWorkerJob, isCurrent: () => boolean): Promise<InstantWorkerRef> {
