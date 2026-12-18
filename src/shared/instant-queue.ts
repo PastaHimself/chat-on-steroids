@@ -21,6 +21,7 @@ const queueTask = instantTaskSchema.extend({
   reviewReason: z.string().trim().min(1).max(1000).optional(),
   workerId: worker.optional(),
   report: evidence.optional(),
+  acceptedAt: timestamp.optional(),
   note: shortNote.optional()
 });
 export type InstantQueueTask = z.infer<typeof queueTask>;
@@ -56,6 +57,7 @@ export const instantQueueSchema = z.object({
   return tasks.every(task => {
     const dispatched = task.dispatchId !== undefined;
     if (dispatched !== (task.workerId !== undefined)) return false;
+    if (task.acceptedAt !== undefined && task.status !== 'passed') return false;
     if (task.reviewState && (!primeReviewed || task.status !== 'review')) return false;
     if ((task.reviewState === 'manual') !== !!task.reviewReason) return false;
     if (task.attempt && (!primeReviewed || !task.previousReport || !task.feedback)) return false;
@@ -150,15 +152,15 @@ export function reportInstantTask(queue: InstantQueue, dispatchId: string, worke
   return replaceTask(queue, { ...task, status: 'review', report: result.data });
 }
 
-export function reviewInstantTask(queue: InstantQueue, dispatchId: string, passed: boolean, note: string, notBefore = 0): InstantQueue {
+export function reviewInstantTask(queue: InstantQueue, dispatchId: string, passed: boolean, note: string, notBefore = 0, acceptedAt?: number): InstantQueue {
   const task = queue.tasks.find(item => item.dispatchId === dispatchId);
   if (task?.status !== 'review') return queue;
   if (passed !== true) return blockInstantTask(queue, dispatchId, note);
   const proof = shortNote.safeParse(note);
-  if (!proof.success || !timestamp.safeParse(notBefore).success) {
+  if (!proof.success || !timestamp.safeParse(notBefore).success || (acceptedAt !== undefined && !timestamp.safeParse(acceptedAt).success)) {
     return blockInstantTask(queue, dispatchId, 'Missing or invalid verification. The queue did not advance.');
   }
-  const next = replaceTask(queue, { ...task, status: 'passed', reviewState: undefined, reviewReason: undefined, note: proof.data });
+  const next = replaceTask(queue, { ...task, status: 'passed', reviewState: undefined, reviewReason: undefined, note: proof.data, ...(acceptedAt !== undefined ? { acceptedAt } : {}) });
   next.notBefore = Math.max(queue.notBefore, notBefore);
   if (next.tasks.every(item => item.status === 'passed')) next.status = 'completed';
   else if (queue.primeReviewed && next.tasks.some(item => item.status === 'blocked') && !canStillProgress(next.tasks)) next.status = 'blocked';

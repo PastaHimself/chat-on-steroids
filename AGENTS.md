@@ -1817,13 +1817,25 @@ send, invalid dependency graph or another malformed reply is refused rather than
 main-process outcome check and the renderer projection) finds the `RESULT:` marker anywhere in
 the report, not just line 0, and extracts `CHANGES:`/`VALIDATION:`/`BLOCKERS:` from the lines
 that follow. Leading/trailing prose and reordered fields are tolerated. The assignment id must
-still match exactly. Queue evidence limit is 8,000 chars (was 4,000); notes are 2,000.
-`fitInstantTerminalReport` keeps a long `INSTANT_DONE` report's DONE status — CHANGES is
-truncated with a pointer to the worker chat while VALIDATION and BLOCKERS are preserved —
-instead of converting it to BLOCKED. Long `INSTANT_BLOCKED` reports keep their actual blocker.
+still match exactly; multiple result markers, missing fields or duplicate evidence fields do not
+constitute a valid completion. Queue evidence limit is 8,000 chars (was 4,000); notes are 2,000.
+`fitInstantTerminalReport` first validates the complete report. A valid long `INSTANT_DONE` report
+keeps its DONE status with truncated CHANGES and its complete validation; a formatted JSON answer
+stays parseable. An incomplete or conflicting report, or validation that cannot fit intact, is
+blocked rather than filled with invented or incomplete evidence. Actual blockers survive fitting
+and are shown even when a worker incorrectly labels its blocked result DONE. A qualified
+“none” with a caveat reaches Prime or manual review in full, but cannot pass a structural-only
+JSON check. The bounded Prime review receives the complete 8,000-character queue report.
+The bridge does not retire an Instant worker on a native final that is only a prefix of that
+assignment's report or is missing required fields: a later final revision can finish the same
+worker. The normal durable-idle cleanup releases a prefix that never grows. Wrong-assignment,
+contradictory and explicit blocked reports are not held as partial; they fail closed immediately.
 Correction admission checks the same parsed, assignment-bound report as worker completion;
 for JSON tasks it matches the parsed CHANGES value, and otherwise the complete redacted report.
 The exact prior worker allocation and ownership must still match before a correction is sent.
+Accepted worker answers remain in the originating transcript during the run and after synthesis;
+the queue records their acceptance time so later updates do not move their timeline position.
+Older queues without that optional timestamp use their last recorded update time.
 
 **Intent:** the user can send, correct, schedule and inspect work without losing authored text
 or duplicating a message after an ambiguous browser outcome. One outbox owns all delivery.

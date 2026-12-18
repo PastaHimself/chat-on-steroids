@@ -314,8 +314,13 @@ export function instantPlanQualityIssue(plan: InstantPlan, _idea: string): strin
  * Shared between the main-process outcome check and the renderer's transcript
  * projection so both agree on what constitutes a valid report.
  */
+const noInstantBlocker = (value: string) => /^(?:none|n\/a)[.!]?$/i.test(value.trim());
+// A qualified "none" is not proof that the caveat is irrelevant. It can only
+// proceed to a Prime or human review that sees the entire statement.
+const qualifiedInstantBlocker = (value: string) => /^(?:none|n\/a)(?:[.!;,:]\s+\S|\s+for\s+\S)/i.test(value.trim());
+
 export function parseInstantReport(report: string, assignmentId: string): {
-  kind: 'done' | 'blocked' | 'invalid';
+  kind: 'done' | 'review' | 'blocked' | 'invalid';
   changes?: string;
   evidence?: string;
   blocker?: string;
@@ -324,6 +329,11 @@ export function parseInstantReport(report: string, assignmentId: string): {
   const lines = report.split('\n').map(line => line.trim()).filter(line => line.length > 0);
   const doneMarker = `RESULT: INSTANT_DONE ${assignmentId}`;
   const blockedMarker = `RESULT: INSTANT_BLOCKED ${assignmentId}`;
+  // Two result headers, even for different assignments, make it unclear which
+  // terminal claim the following evidence belongs to.
+  if (lines.filter(line => /^RESULT:\s*INSTANT_(?:DONE|BLOCKED)(?:\s|$)/.test(line)).length !== 1) {
+    return { kind: 'invalid', raw: report };
+  }
   const resultIndex = lines.findIndex(line =>
     line === doneMarker || line === blockedMarker ||
     line.startsWith(doneMarker + ' ') || line.startsWith(blockedMarker + ' '));
@@ -339,25 +349,55 @@ export function parseInstantReport(report: string, assignmentId: string): {
     const value = line.slice(prefix.length).trim();
     return value || undefined;
   };
-  // BLOCKERS can also appear as the last line even when other fields follow a different order.
-  const blockersLine = [...rest].reverse().find(l => l.startsWith('BLOCKERS:'));
-  const blocker = blockersLine?.slice('BLOCKERS:'.length).trim() || undefined;
+  const blockerValues = rest.filter(line => line.startsWith('BLOCKERS:'))
+    .map(line => line.slice('BLOCKERS:'.length).trim()).filter(Boolean);
+  // Keep a real blocker if a blocked report later contradicts it with "none".
+  const blocker = blockerValues.find(value => !noInstantBlocker(value)) ?? blockerValues[0];
   if (isBlocked) {
     return { kind: 'blocked', blocker, raw: report };
   }
+  // A later duplicate must not hide an earlier blocker or replace the actual
+  // validation. A missing BLOCKERS field is not evidence that none existed.
+  if (['CHANGES', 'VALIDATION', 'BLOCKERS'].some(name => rest.filter(line => line.startsWith(name + ':')).length !== 1)) {
+    return { kind: 'invalid', blocker, raw: report };
+  }
   const changes = field('CHANGES');
   const evidence = field('VALIDATION');
-  const blockersValue = blocker?.toLowerCase() ?? '';
-  const hasBlockers = blockersValue && blockersValue !== 'none' && blockersValue !== 'n/a';
+  const qualified = !!blocker && qualifiedInstantBlocker(blocker);
+  const hasBlockers = !!blocker && !noInstantBlocker(blocker);
   // Placeholder values like <...> mean the worker did not fill in the template.
   const placeholder = (v: string | undefined) => !v || /^<.*>$/.test(v);
   // Evidence that says verification did not happen is not completion evidence.
   const negativeEvidence = /^(?:failed|blocked|unverified|denied|refused|not (?:checked|run|verified)|none|n\/a)(?:\W|$)/i;
-  if (placeholder(changes) || placeholder(evidence) ||
-      (evidence !== undefined && negativeEvidence.test(evidence)) || hasBlockers) {
+  if (placeholder(changes) || placeholder(evidence) || placeholder(blocker) ||
+      (evidence !== undefined && negativeEvidence.test(evidence)) || (hasBlockers && !qualified)) {
     return { kind: 'invalid', changes, evidence, blocker, raw: report };
   }
-  return { kind: 'done', changes, evidence, blocker, raw: report };
+  return { kind: qualified ? 'review' : 'done', changes, evidence, blocker, raw: report };
+}
+
+/** A native final can arrive while the same answer is still being rendered. Hold only
+ * a recognizable prefix of this exact assignment; a different or contradictory report
+ * remains a terminal refusal. The existing worker-idle policy handles a prefix that
+ * never receives another revision. */
+export function instantReportIsPartial(report: string, assignmentId: string): boolean {
+  const text = report.trim();
+  if (!text) return false;
+  const done = `RESULT: INSTANT_DONE ${assignmentId}`;
+  const blocked = `RESULT: INSTANT_BLOCKED ${assignmentId}`;
+  if (text === blocked || text.startsWith(blocked + ' ')) return false;
+  if (done.startsWith(text) || blocked.startsWith(text)) return true;
+  const lines = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  const results = lines.filter(line => /^RESULT:\s*INSTANT_(?:DONE|BLOCKED)(?:\s|$)/.test(line));
+  if (results.length !== 1 || !(results[0] === done || results[0]!.startsWith(done + ' '))) return false;
+  const rest = lines.slice(lines.indexOf(results[0]!) + 1);
+  if (['CHANGES', 'VALIDATION', 'BLOCKERS'].some(name => rest.filter(line => line.startsWith(name + ':')).length > 1)) return false;
+  const blocker = rest.find(line => line.startsWith('BLOCKERS:'))?.slice('BLOCKERS:'.length).trim();
+  if (blocker && !noInstantBlocker(blocker) && !qualifiedInstantBlocker(blocker)) return false;
+  return ['CHANGES', 'VALIDATION', 'BLOCKERS'].some(name => {
+    const fields = rest.filter(line => line.startsWith(name + ':'));
+    return fields.length === 0 || (fields.length === 1 && !fields[0]!.slice(name.length + 1).trim());
+  });
 }
 
 /** Called only with the current browser-settled answer of a broker-owned worker.
@@ -377,33 +417,52 @@ export function fitInstantTerminalReport(text: string, assignmentId: string, lim
   const markerIndex = lines.findIndex(line =>
     line === done || line === blocked || line.startsWith(done + ' ') || line.startsWith(blocked + ' '));
   if (markerIndex === -1) return text;
-  const isBlocked = lines[markerIndex]!.startsWith(blocked);
   const rest = lines.slice(markerIndex + 1);
-  const field = (name: string): string | undefined => {
-    const prefix = name + ':';
-    const line = rest.find(l => l.startsWith(prefix));
-    return line ? line.slice(prefix.length).trim() || undefined : undefined;
-  };
-  const blockersLine = [...rest].reverse().find(l => l.startsWith('BLOCKERS:'));
-  const statedBlocker = blockersLine?.slice('BLOCKERS:'.length).trim();
-  if (isBlocked) {
+  const parsed = parseInstantReport(text.replace(/\r\n/g, '\n'), assignmentId);
+  if (parsed.kind === 'invalid' || parsed.kind === 'blocked') {
+    const statedBlocker = rest.filter(line => line.startsWith('BLOCKERS:'))
+      .map(line => line.slice('BLOCKERS:'.length).trim())
+      .find(value => value && !noInstantBlocker(value));
     const preserved = statedBlocker && statedBlocker.toLowerCase() !== 'none'
       ? statedBlocker.slice(0, 500)
-      : 'Worker report exceeded the handoff limit. Open the worker chat for the full reply; no work was accepted.';
+      : 'The worker report was incomplete or exceeded the handoff limit. Open the worker chat; no work was accepted.';
     return [blocked, 'CHANGES: Full answer remains in the worker chat.',
       'VALIDATION: No successful handoff was verified.', 'BLOCKERS: ' + preserved].join('\n');
   }
   // DONE but oversized: keep the DONE marker and the evidence lines, truncate CHANGES.
-  const evidence = field('VALIDATION') ?? 'See the worker chat for the full report.';
-  const blockers = statedBlocker ?? 'none';
-  const overhead = [done, 'CHANGES: ', 'VALIDATION: ' + evidence.slice(0, 800), 'BLOCKERS: ' + blockers.slice(0, 300)].join('\n').length;
-  const changesBudget = Math.max(200, limit - overhead - 120);
-  const changes = (field('CHANGES') ?? 'See the worker chat.').slice(0, changesBudget) +
-    ' [truncated — full report in the worker chat]';
-  const fitted = [done, 'CHANGES: ' + changes, 'VALIDATION: ' + evidence.slice(0, 800),
-    'BLOCKERS: ' + blockers.slice(0, 300)].join('\n');
-  return fitted.length <= limit ? fitted : [done, 'CHANGES: Report too large; open the worker chat.',
-    'VALIDATION: Not verifiable from the truncated report.', 'BLOCKERS: none'].join('\n');
+  const evidence = parsed.evidence!;
+  const blockers = parsed.blocker!;
+  const unavailable = [blocked, 'CHANGES: Full answer remains in the worker chat.',
+    'VALIDATION: No successful handoff was verified.', 'BLOCKERS: The report could not fit safely; open the worker chat.'].join('\n');
+  const overhead = [done, 'CHANGES: ', 'VALIDATION: ' + evidence, 'BLOCKERS: ' + blockers].join('\n').length;
+  const available = limit - 1 - overhead;
+  const suffix = ' [truncated — full report in the worker chat]';
+  // Never drop the end of validation, which may contain a failed check or caveat.
+  // If there is no room for a useful changes excerpt, hold the result instead.
+  if (available < 1 || (parsed.changes!.length > available && available <= suffix.length)) return unavailable;
+  let changes = parsed.changes!;
+  if (changes.length > available && changes.startsWith('ANSWER_JSON ')) {
+    // Keep the worker's structured answer parseable; slicing its JSON source can
+    // cut an escape or quote and expose raw serialization to the chat.
+    let answer: unknown;
+    try { answer = JSON.parse(changes.slice('ANSWER_JSON '.length)); } catch { return unavailable; }
+    if (typeof answer !== 'string') return unavailable;
+    let low = 0, high = answer.length, best = '';
+    while (low <= high) {
+      const middle = Math.floor((low + high) / 2);
+      let end = middle;
+      if (end > 0 && end < answer.length && /[\uD800-\uDBFF]/.test(answer[end - 1]!) && /[\uDC00-\uDFFF]/.test(answer[end]!)) end--;
+      const candidate = 'ANSWER_JSON ' + JSON.stringify(answer.slice(0, end) + suffix);
+      if (candidate.length <= available) { best = candidate; low = middle + 1; }
+      else high = middle - 1;
+    }
+    if (!best || best === 'ANSWER_JSON ' + JSON.stringify(suffix)) return unavailable;
+    changes = best;
+  } else if (changes.length > available) {
+    changes = changes.slice(0, available - suffix.length) + suffix;
+  }
+  const fitted = [done, 'CHANGES: ' + changes, 'VALIDATION: ' + evidence, 'BLOCKERS: ' + blockers].join('\n');
+  return fitted.length < limit ? fitted : unavailable;
 }
 
 export function instantPlannerPrompt(workers: number): string {

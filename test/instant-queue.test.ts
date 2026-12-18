@@ -33,6 +33,14 @@ describe('Instant assignment queue', () => {
     expect(ready.tasks[0]!.status).toBe('pending');
   });
 
+  it('retains the actual acceptance time across restore and rejects it on unfinished work', () => {
+    const claimed = claimInstantTask(approved(), 0, 'one')!;
+    const checked = reviewInstantTask(report(claimed.queue), 'run:a', true, 'Checked', 0, 123);
+    expect(restore(checked).tasks[0]).toMatchObject({ status: 'passed', acceptedAt: 123 });
+    expect(instantQueueSchema.safeParse({ ...claimed.queue, tasks: claimed.queue.tasks.map((task, i) =>
+      i ? task : { ...task, acceptedAt: 123 }) }).success).toBe(false);
+  });
+
   it('respects per-run capacity and plan order among eligible tasks, including fan-in', () => {
     const first = claimInstantTask(approved(), 0, 'one')!;
     expect(claimInstantTask(first.queue, 0, 'one')).toBeNull();

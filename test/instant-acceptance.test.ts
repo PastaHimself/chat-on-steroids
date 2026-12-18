@@ -328,6 +328,38 @@ it('blocks mismatched evidence without releasing dependents; an independent task
   expect(broker.pendingWorkerSpawns()).toEqual([]);
 });
 
+it.each(['accept', 'block'] as const)('sends a qualified blocker to Prime and follows its %s verdict', async decision => {
+  const { run, requestInstantPump, startInstantRuntime, broker, draft, join } = await setup();
+  const planned = [
+    {id:'a', task:'Inspect the source.', verify:'Cite the source.', dependsOn:[], readOnly:true},
+    {id:'b', task:'Summarize the source.', verify:'Use the cited source.', dependsOn:['a'], readOnly:true}
+  ];
+  ask.mockImplementation(async (prompt:string) => {
+    if (prompt.startsWith('You are the Instant Prime. Review this one worker report')) {
+      expect(prompt).toContain('actual runtime remains unverified');
+      return JSON.stringify({decision, reason:decision === 'accept' ? 'The inspection meets the check.' : 'The required runtime is unverified.'});
+    }
+    if (prompt.startsWith('You are the Instant prime reviewing the finished task plan')) return JSON.stringify({summary:'Reviewed.'});
+    return JSON.stringify({tasks:planned});
+  });
+  startInstantRuntime();
+  const {plan, sessionId} = await draft(1);
+  const {runId} = await run.start({planId:plan.planId, concurrency:1});
+  requestInstantPump();
+  await eventually(() => expect(broker.pendingWorkerSpawns()).toHaveLength(1));
+  const worker = join(`${runId}:a`);
+  broker.finishAgent(worker, [
+    `RESULT: INSTANT_DONE ${runId}:a`, 'CHANGES: Source cited.', 'VALIDATION: Inspected the source.',
+    'BLOCKERS: none for the inspection; actual runtime remains unverified.'
+  ].join('\n'));
+  if (decision === 'accept') {
+    await eventually(() => expect(broker.pendingWorkerSpawns().some(w => w.task.includes(`${runId}:b`))).toBe(true));
+  } else {
+    await eventually(async () => expect((await run.status(sessionId))?.tasks[0]).toMatchObject({status:'blocked', note:expect.stringContaining('runtime')}));
+    expect(broker.pendingWorkerSpawns()).toEqual([]);
+  }
+});
+
 it('gets exactly two bounded, read-only corrections for the same task and then blocks it', async () => {
   const { run, broker, draft, join, finish, startInstantRuntime } = await setup();
   ask.mockResolvedValueOnce(JSON.stringify({ tasks: [tasks[0]] }));

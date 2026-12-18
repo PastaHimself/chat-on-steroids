@@ -1,4 +1,5 @@
 import { modelSelectionDiagnostic, type ModelSelectionDiagnostic } from '../shared/model-selection-diagnostic.js';
+import { instantReportIsPartial } from '../shared/instant-plan.js';
 import { nextWorkerArchive, onWorkerChatReady, readyForWake, settleWorkerArchive } from './worker-archive.js';
 import { considerTurnRotation, noteRotationDeclined, noteStopFallback, stopFallbackDue, type RotationDeps } from './turn-rotation.js';
 import { armRotationFence, clearRotationFence, FENCE_MS, restoreRotationFences, rotationFenced, rotationFenceTurn } from './rotation-fence.js';
@@ -2543,6 +2544,11 @@ async function reconcileWorkerFinish(id: string, sessionId: string, observations
   const current = agentInfoForOwnedConversation(id);
   if (!finalText || !current || current.runId !== worker.runId || current.state !== worker.state ||
       current.sleptAt !== worker.sleptAt || current.lastRevivalCommandId !== worker.lastRevivalCommandId) return true;
+  // An Instant report can be marked final before its next Fiber revision arrives.
+  // Do not consume the one-shot allocation on a prefix of its exact report; the
+  // next observation rechecks this same owner, and normal idle cleanup bounds a
+  // prefix that never grows into a report.
+  if (current.instant && instantReportIsPartial(finalText, current.instant.assignmentId)) return true;
   const staged = stageWorkerConversationFinish(id, finalText);
   if (!staged?.report) return true;
   try {

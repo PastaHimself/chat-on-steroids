@@ -274,7 +274,7 @@ export function createInstantController(deps: InstantControllerDeps) {
         if (passed === null) continue;
         run = { ...run, queue: reviewInstantTask(run.queue, task.dispatchId, passed,
           passed ? 'Automatic check passed: non-empty JSON object. Content was not independently verified.' :
-            'Automatic result format check failed.') };
+            'Automatic result format check failed.', 0, now()) };
         await replace(run);
       }
     }
@@ -356,7 +356,7 @@ export function createInstantController(deps: InstantControllerDeps) {
             const queue = !verdict || (verdict.decision === 'accept' && !current.readOnly && current.resultFormat !== 'json-object')
               ? holdInstantTaskForManualReview(latest.queue, dispatchId,
                 verdict?.reason ?? 'Prime review did not return a usable verdict. Inspect the worker report; nothing was resent.')
-              : verdict.decision === 'accept' ? reviewInstantTask(latest.queue, dispatchId, true, verdict.reason) :
+              : verdict.decision === 'accept' ? reviewInstantTask(latest.queue, dispatchId, true, verdict.reason, 0, now()) :
                 verdict.decision === 'correct' ? correctInstantTask(latest.queue, dispatchId, verdict.reason) :
                   blockInstantTask(latest.queue, dispatchId, verdict.reason);
             await replace({ ...latest, queue });
@@ -676,7 +676,7 @@ export function createInstantController(deps: InstantControllerDeps) {
             if (accepted && task.resultFormat === 'json-object' && task.report && checkInstantTextResult(jobFor(run, task), task.report) === false) {
               throw new Error('This result failed the required format check and cannot be accepted.');
             }
-            queue = reviewInstantTask(run.queue, request.dispatchId, accepted, accepted ? 'Accepted by the user.' : 'Rejected by the user.');
+            queue = reviewInstantTask(run.queue, request.dispatchId, accepted, accepted ? 'Accepted by the user.' : 'Rejected by the user.', 0, now());
           } else {
             if (request.action === 'resume') {
               if (!await scopeCurrent(run)) throw new Error('The original chat or project changed.');

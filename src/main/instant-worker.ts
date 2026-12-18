@@ -148,7 +148,7 @@ function correctionSourceMatches(job: InstantWorkerJob): boolean {
   const report = redactSecretText(prior.result).replace(/\r\n/g, '\n').trim();
   if (prior.result.length >= MAX_MESSAGE_CHARS) return false;
   const parsed = parseInstantReport(report, priorAssignment);
-  if (parsed.kind !== 'done') return false;
+  if (parsed.kind !== 'done' && !(parsed.kind === 'review' && job.task.resultFormat !== 'json-object')) return false;
   return (job.task.resultFormat === 'json-object' ? parsed.changes : report) === correction.priorReport;
 }
 
@@ -237,14 +237,22 @@ export function instantWorkerOutcome(job: InstantWorkerJob, ref: InstantWorkerRe
   if (!worker.conversationId || worker.silenceParked || !report ||
       (worker.state !== 'sleeping' && worker.state !== 'finished')) return blocked('No confirmed Instant finish report.');
   const parsed = parseInstantReport(report, job.assignmentId);
+  const blockerReason = parsed.blocker && !/^(?:none|n\/a)[.!]?$/i.test(parsed.blocker.trim()) ? parsed.blocker : undefined;
   if (parsed.kind === 'blocked') {
-    const reason = parsed.blocker;
-    return blocked(reason && reason.toLowerCase() !== 'none'
-      ? reason.slice(0, 1000)
+    return blocked(blockerReason
+      ? blockerReason.slice(0, 1000)
       : 'The worker reported a blocker without a usable reason. See the worker chat.');
   }
   if (parsed.kind === 'invalid') {
+    if (blockerReason) {
+      return blocked(blockerReason.slice(0, 1000));
+    }
     return blocked('Missing or invalid Instant completion evidence. Review the worker chat.');
+  }
+  if (parsed.kind === 'review' && job.task.resultFormat === 'json-object') {
+    // The JSON-only handoff discards the surrounding report, so its caveat could
+    // not reach either Prime or the structural checker. Never advance it unseen.
+    return blocked(parsed.blocker?.slice(0, 1000) || 'The worker reported an unresolved caveat.');
   }
   return { status: 'done', result: job.task.resultFormat === 'json-object' ? parsed.changes! : report };
 }
