@@ -1794,6 +1794,10 @@ In New Chat, an approved plan reserves its existing outbox UUID for one exact In
 message. A matching native first-message receipt, recorded session, project and profile must
 agree before the queue can start. No chosen or ambient alternate chat and no replay after an
 ambiguous send. The effective model, scope and worker cap stay binding. See [Instant Mode](docs/instant-mode.md).
+After approval, every model check resolves the pinned model itself, independent of catalog order.
+While model discovery is pending, the queue records settled worker results but waits to review or
+admit more work; the discovery change notification wakes it. A claim is returned to pending only
+if the broker has not been called. An interrupted or uncertain send is never retried this way.
 
 **Planner output tolerance (2026-12 audit).** Real Instant models produce messy JSON. The plan
 parser strips unknown keys from tasks and the envelope instead of rejecting the whole plan
@@ -1803,7 +1807,9 @@ omitted (writable), ambiguous values fail closed to `true` (read-only). Tasks ar
 sorted so dependencies always precede dependents; out-of-order arrays are accepted, cycles and
 missing references are still rejected. Up to 8 dependencies per task (was 3). Build requests that
 produce shallow plans get up to 3 retry attempts with specific quality feedback
-(`instantPlanQualityIssue`) before the plan is refused.
+(`instantPlanQualityIssue`) before the plan is refused. One fully received malformed JSON or task
+shape gets a separate, bounded reformat request without quoting the rejected reply; an uncertain
+send, invalid dependency graph or another malformed reply is refused rather than replayed.
 
 **Worker report tolerance (2026-12 audit).** `parseInstantReport` (shared, used by both the
 main-process outcome check and the renderer projection) finds the `RESULT:` marker anywhere in

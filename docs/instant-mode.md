@@ -34,6 +34,9 @@ without weakening security:
   still refused.
 - **Decomposition**: build requests that produce a single large task are
   retried up to 3 times with specific structural feedback before being refused.
+- **Malformed replies**: one fully received reply with invalid JSON or task
+  fields can be requested again. An uncertain browser send is not repeated,
+  and every new reply must pass the same plan and dependency checks.
 - **Worker reports**: the `RESULT:` marker is found anywhere in the report,
   not just the first line. Leading/trailing prose and reordered
   `CHANGES:`/`VALIDATION:`/`BLOCKERS:` fields are tolerated. Reports up to
@@ -49,7 +52,8 @@ without weakening security:
 - Enable **Sub-agents** under **Workspace → Permissions** and use the matching
   desktop build and browser extension. Refresh the model list if it cannot
   confirm Instant. The prime does not borrow the separate Goal & Loop helper
-  setting or fall back to a reasoning model.
+  setting or fall back to a reasoning model. A running plan waits while a model
+  refresh is in progress, then checks its original model again before continuing.
 - Instant does not run in worker or helper chats, in app-wide read-only mode,
   or with isolated worker worktrees.
 

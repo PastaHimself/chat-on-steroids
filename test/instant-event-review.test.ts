@@ -9,16 +9,19 @@ const reason = 'The report identifies the object and explains the example.';
 const scope = { sessionId: 's', projectId: null };
 const flush = () => new Promise<void>(resolve => setImmediate(resolve));
 function fixture(tasks: InstantTask[], initial: unknown = null) {
-  let disk = structuredClone(initial), chat = 'c', unavailable = false;
+  let disk = structuredClone(initial), chat = 'c', unavailable = false, modelPending = false;
+  let models = ['gpt-6'];
+  let onSave: (data: unknown) => void = () => {};
   const jobs: InstantWorkerJob[] = [], wake = vi.fn(), reviewTask = vi.fn<NonNullable<InstantControllerDeps['reviewTask']>>();
   const reviewPrime = vi.fn<NonNullable<InstantControllerDeps['reviewPrime']>>().mockResolvedValue('Combined answer.');
   const attempts = vi.fn();
   const outcomes = new Map<string, ReturnType<InstantControllerDeps['outcome']>>();
   const format = vi.fn<NonNullable<InstantControllerDeps['check']>>().mockResolvedValue(null);
   const c = createInstantController({
-    load: async () => structuredClone(disk), save: async data => { disk = structuredClone(data); },
+    load: async () => structuredClone(disk), save: async data => { disk = structuredClone(data); onSave(data); },
     session: async id => id === scope.sessionId ? {conversationId: chat, projectId: null} : id === 'other' ? {conversationId: 'other-chat', projectId:null} : null,
-    draftPlan: async () => ({tasks}), workerModel: () => 'gpt-6', maxWorkers: () => 2,
+    draftPlan: async () => ({tasks}), workerModel: requested => modelPending ? null : requested ? (models.includes(requested) ? requested : null) : models[0] ?? null,
+    modelPending: () => modelPending, maxWorkers: () => 2,
     dispatch: async job => {
       attempts();
       if (unavailable) throw Error('capacity');
@@ -38,8 +41,84 @@ function fixture(tasks: InstantTask[], initial: unknown = null) {
     outcomes.set(job.assignmentId, {status:'done', result:txt});
   };
   return { c, start, drain, jobs, finish, reviewTask, reviewPrime, wake, attempts, format, outcomes, disk: () => structuredClone(disk),
-    setChat: (v:string) => { chat=v; }, capacity: (v:boolean) => { unavailable=v; } };
+    setChat: (v:string) => { chat=v; }, setModels: (v:string[]) => { models=v; }, setModelPending: (v:boolean) => { modelPending=v; },
+    onSave: (fn:(data:unknown)=>void) => { onSave=fn; },
+    capacity: (v:boolean) => { unavailable=v; } };
 }
+
+it('waits for an in-progress model refresh and resumes review and dispatch on its completion event', async () => {
+  const x = fixture([task('A'), task('B',['A'])]);
+  x.reviewTask.mockResolvedValue({decision:'accept', reason});
+  await x.start();
+  x.setModelPending(true);
+  x.finish(x.jobs[0]!);
+  await x.drain();
+  expect(x.reviewTask).not.toHaveBeenCalled();
+  expect((await x.c.status('s'))?.tasks[0]).toMatchObject({status:'review'});
+  expect((await x.c.status('s'))?.message).toContain('model list');
+  expect(x.jobs).toHaveLength(1);
+  x.setModelPending(false);
+  await x.drain();
+  expect(x.reviewTask).toHaveBeenCalledOnce();
+  expect(x.jobs.map(job => job.task.id)).toEqual(['A', 'B']);
+  expect((await x.c.status('s'))?.message).toBeUndefined();
+});
+
+it('returns a claimed task to pending when refresh starts before broker admission', async () => {
+  const x = fixture([task('A'), task('B',['A'])]);
+  x.reviewTask.mockResolvedValue({decision:'accept', reason});
+  await x.start();
+  x.onSave(data => {
+    const saved = data as { runs: Array<{ queue: { tasks: Array<{id:string; status:string}> } }> };
+    if (saved.runs[0]?.queue.tasks.some(t => t.id === 'B' && t.status === 'running')) x.setModelPending(true);
+  });
+  x.finish(x.jobs[0]!);
+  await x.drain();
+  expect(x.jobs.map(job => job.task.id)).toEqual(['A']);
+  expect((await x.c.status('s'))?.tasks[1]?.status).toBe('pending');
+  x.onSave(() => {});
+  x.setModelPending(false);
+  await x.drain();
+  expect(x.jobs.map(job => job.task.id)).toEqual(['A','B']);
+});
+
+it('waits for discovery before final synthesis instead of making it unavailable', async () => {
+  const x = fixture([task('A')]);
+  x.reviewTask.mockResolvedValue({decision:'accept', reason});
+  await x.start();
+  x.onSave(data => {
+    const saved = data as { runs: Array<{ queue: { status:string } }> };
+    if (saved.runs[0]?.queue.status === 'completed') x.setModelPending(true);
+  });
+  x.finish(x.jobs[0]!);
+  await x.drain();
+  expect(x.reviewPrime).not.toHaveBeenCalled();
+  expect((await x.c.status('s'))?.primeReviewState).toBe('queued');
+  x.onSave(() => {});
+  x.setModelPending(false);
+  await x.drain();
+  expect(x.reviewPrime).toHaveBeenCalledOnce();
+  expect((await x.c.status('s'))?.primeReviewState).toBe('complete');
+});
+
+it('keeps the approved model when catalog order changes and never substitutes another model', async () => {
+  const x = fixture([task('A'), task('B',['A'])]);
+  x.reviewTask.mockResolvedValue({decision:'accept', reason});
+  const draft = await x.c.draft({...scope, idea:'I want examples', concurrency:2});
+  if (!('planId' in draft)) throw Error('missing plan');
+  x.setModels(['other', 'gpt-6']);
+  await x.c.start({planId:draft.planId, concurrency:2});
+  await x.c.tick();
+  expect(x.jobs[0]?.model).toBe('gpt-6');
+  x.finish(x.jobs[0]!);
+  await x.drain();
+  expect(x.jobs[1]?.model).toBe('gpt-6');
+  x.setModels(['other']);
+  x.finish(x.jobs[1]!);
+  await x.drain();
+  expect(x.reviewTask).toHaveBeenCalledTimes(1);
+  expect((await x.c.status('s'))?.tasks[1]).toMatchObject({status:'review', reviewState:'manual'});
+});
 
 it('waits for one Prime verdict, not completion text or polling, before unlocking a dependent', async () => {
   const x = fixture([task('A'), task('B',['A'])]);

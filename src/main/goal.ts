@@ -47,7 +47,7 @@ import { requestBrowserDecision, authorizeBrowserHelperRetry } from './session/i
 import { goalErrorKey, goalErrorMessage } from '../shared/goal-errors.js';
 import { userPromptText } from '../shared/user-prompt.js';
 import { MAX_TASK_REQUEST_CHARS, planProgressText, taskRequestProblem, type TaskProgressUpdate } from '../shared/task-progress.js';
-import { instantPlannerPrompt, instantWorkerCountSchema, parseInstantResponse, requiresInstantHandoffs, hasInstantHandoffs, instantPlanQualityIssue, parseInstantPrimeSummary, parseInstantTaskVerdict, type InstantNonPlan, type InstantPlan, type InstantTask } from '../shared/instant-plan.js';
+import { instantPlannerPrompt, instantWorkerCountSchema, parseInstantResponse, requiresInstantHandoffs, hasInstantHandoffs, instantPlanQualityIssue, parseInstantPrimeSummary, parseInstantTaskVerdict, type InstantNonPlan, type InstantPlan, type InstantPlanDiagnostic, type InstantTask } from '../shared/instant-plan.js';
 import { TaskRequestError } from './task-request.js';
 import { redactSecretText } from './redaction.js';
 import type { InstantTaskReviewInput, InstantTaskVerdict } from './instant-controller.js';
@@ -2688,9 +2688,26 @@ export async function draftInstantPlan(
     'Split substantial requests into small tasks with explicit handoffs. Ask only for a material blocker, not for better wording. Never call tools, apps or connectors. Do not execute or queue any work.'
   ].join('\n\n');
   onProgress?.({ phase: 'generating', text: '' });
-  const modelReply = async (promptText: string) => parseInstantResponse(
-    await requestInstantPrime(promptText, model, signal), diagnostic =>
-      logWarn('instant: planner reply rejected ' + JSON.stringify(diagnostic)));
+  // Only a fully received malformed document is safe to ask the temporary planner to
+  // reformat. Never retry a failed or uncertain send, and never feed its reply back as
+  // instructions. The same strict parser validates the new answer, with one retry for
+  // the entire draft, including any later decomposition requests.
+  let repairedMalformedReply = false;
+  const modelReply = async (promptText: string) => {
+    const raw = await requestInstantPrime(promptText, model, signal);
+    let malformed = false;
+    const logDiagnostic = (diagnostic: InstantPlanDiagnostic) => {
+      malformed = diagnostic.failure === 'invalid_json' || diagnostic.failure === 'shape';
+      logWarn('instant: planner reply rejected ' + JSON.stringify(diagnostic));
+    };
+    try { return parseInstantResponse(raw, logDiagnostic); }
+    catch (error) {
+      if (!malformed || repairedMalformedReply) throw error;
+      repairedMalformedReply = true;
+      const retry = promptText + '\n\nThe previous reply was not a valid plan document. Return a complete JSON object: every task needs an id, task, verify, and dependsOn dependency list. Do not execute anything.';
+      return parseInstantResponse(await requestInstantPrime(retry, model, signal), logDiagnostic);
+    }
+  };
   let decision = await modelReply(question);
   // For requests that need decomposition, retry with specific quality feedback.
   // Up to 3 attempts: the first retry names the structural problem, the second

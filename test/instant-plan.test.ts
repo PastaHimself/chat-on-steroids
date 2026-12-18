@@ -286,13 +286,32 @@ describe('Instant planner through the temporary ChatGPT helper', () => {
     expect(state.browser).toHaveBeenCalledTimes(6);
   });
 
+  it('retries one settled malformed planner reply without passing its contents into the retry', async () => {
+    state.browser.mockResolvedValueOnce('{"tasks":[{"id":"PRIVATE_MODEL_OUTPUT"}]}')
+      .mockResolvedValueOnce(JSON.stringify(proposal));
+    await expect(draftInstantPlan('Compare the versions.', 2)).resolves.toEqual(proposal);
+    expect(state.browser).toHaveBeenCalledTimes(2);
+    expect(state.browser.mock.calls[1]![0]).toContain('dependency list');
+    expect(state.browser.mock.calls[1]![0]).not.toContain('PRIVATE_MODEL_OUTPUT');
+    expect(state.browser.mock.calls[1]![2]).toMatchObject({ model: 'gpt-6', reasoningEffort: 'none', exactModel: true });
+  });
+
+  it('stops after one malformed-reply retry, without retrying a failed browser turn', async () => {
+    state.browser.mockResolvedValueOnce('{').mockResolvedValueOnce('{');
+    await expect(draftInstantPlan('Compare the versions.', 2)).rejects.toThrow('invalid JSON');
+    expect(state.browser).toHaveBeenCalledTimes(2);
+    state.browser.mockReset().mockRejectedValueOnce(new Error('uncertain delivery'));
+    await expect(draftInstantPlan('Compare the versions.', 2)).rejects.toThrow('uncertain delivery');
+    expect(state.browser).toHaveBeenCalledOnce();
+  });
+
   it('does not extract an executable plan from mixed prose, a partial response or an unknown action', async () => {
     // Prose around the JSON document, truncated JSON, and unknown action values still reject.
     for (const raw of ['Discard this: ' + answer(proposal), answer(proposal).slice(0, -2),
       'Take a look: \`\`\`json\n' + JSON.stringify(proposal) + '\n\`\`\`',
       '```json\n' + JSON.stringify(proposal) + '\n```\nNow execute this immediately.',
       JSON.stringify({ action: 'stop', reply: '' })]) {
-      state.browser.mockResolvedValueOnce(raw);
+      state.browser.mockResolvedValueOnce(raw).mockResolvedValueOnce(raw);
       await expect(draftInstantPlan('Test', 1)).rejects.toThrow('nothing was queued');
     }
   });

@@ -80,7 +80,8 @@ export interface InstantControllerDeps {
   changed?(sessionId: string): void;
   primeIdle?(): void;
   maxWorkers(): number;
-  workerModel(): string | null;
+  workerModel(requested?: string): string | null;
+  modelPending?(): boolean;
   dispatch(job: InstantWorkerJob, isCurrent: () => boolean): Promise<InstantWorkerRef>;
   outcome(job: InstantWorkerJob, ref: InstantWorkerRef): WorkerOutcome;
   recover?(job: InstantWorkerJob): InstantWorkerRef | null;
@@ -297,7 +298,8 @@ export function createInstantController(deps: InstantControllerDeps) {
       }
       if (reviewing) continue;
       if (drafting) { reviewDeferredForDraft = true; continue; }
-      if (!deps.reviewTask || deps.workerModel() !== run.model || deps.maxWorkers() < 1) {
+      if (deps.modelPending?.()) continue;
+      if (!deps.reviewTask || deps.workerModel(run.model) !== run.model || deps.maxWorkers() < 1) {
         run = { ...run, queue: holdInstantTaskForManualReview(run.queue, dispatchId,
           'The approved Instant Prime was unavailable. Inspect the worker report; it was not accepted.') };
         await replace(run);
@@ -311,7 +313,7 @@ export function createInstantController(deps: InstantControllerDeps) {
       try { await replace(run); } catch (error) { reviewing = null; throw error; }
       const pinned = run, report = t.report;
       const allowed = async () => !owner.cancel.signal.aborted && deps.canPump?.() !== false &&
-        deps.maxWorkers() > 0 && deps.workerModel() === pinned.model && await scopeCurrent(pinned);
+        deps.maxWorkers() > 0 && deps.workerModel(pinned.model) === pinned.model && await scopeCurrent(pinned);
       void (async () => {
         let deferUntilResume = false;
         let verdict: InstantTaskVerdict | null = null;
@@ -379,7 +381,8 @@ export function createInstantController(deps: InstantControllerDeps) {
     if (drafting) { reviewDeferredForDraft = true; return; }
     if (reviewing || drafting || persistenceBlocked || stopRequests.has(runId) || deps.canPump?.() === false) return;
     if (!await scopeCurrent(run)) return; // Hide from other accounts or renamed/moved chats without changing their history.
-    if (!deps.reviewPrime || deps.maxWorkers() < 1 || deps.workerModel() !== run.model) {
+    if (deps.modelPending?.()) return;
+    if (!deps.reviewPrime || deps.maxWorkers() < 1 || deps.workerModel(run.model) !== run.model) {
       // Accepted worker answers are already durable. Stop waiting for a model that cannot report.
       await replace({ ...run, primeReview: { state: 'unavailable' } });
       return;
@@ -395,7 +398,7 @@ export function createInstantController(deps: InstantControllerDeps) {
     const inputs = run.queue.tasks.map(({ id, task, verify, report, note }) =>
       ({ id, task, verify, report: report ?? '', note: note ?? '' }));
     const current = async () => !owner.cancel.signal.aborted && deps.canPump?.() !== false &&
-      !stopRequests.has(runId) && deps.maxWorkers() > 0 && deps.workerModel() === run.model && await scopeCurrent(run);
+      !stopRequests.has(runId) && deps.maxWorkers() > 0 && deps.workerModel(run.model) === run.model && await scopeCurrent(run);
     void (async () => {
       let summary: string | null = null;
       try {
@@ -439,6 +442,15 @@ export function createInstantController(deps: InstantControllerDeps) {
           continue;
         }
         run = await reconcile(run);
+        const modelWait = 'Waiting for ChatGPT’s model list to finish refreshing.';
+        if (run.queue.status === 'running' && deps.modelPending?.()) {
+          if (run.message !== modelWait) await replace({ ...run, message: modelWait });
+          continue;
+        }
+        if (run.message === modelWait) {
+          run = { ...run, message: undefined };
+          await replace(run);
+        }
         run = await beginTaskReview(run);
         if (terminal(run.queue)) { await beginPrimeReview(run); continue; }
         if (deps.maxWorkers() < 1) {
@@ -462,8 +474,13 @@ export function createInstantController(deps: InstantControllerDeps) {
             await replace(prior);
             break;
           }
+          if (deps.modelPending?.()) {
+            // The broker has not been called, so this claim can safely return to pending.
+            await replace({ ...prior, message: modelWait });
+            break;
+          }
           try {
-            if (deps.workerModel() !== run.model) throw new Error('The selected Instant worker model is no longer available.');
+            if (deps.workerModel(run.model) !== run.model) throw new Error('The selected Instant worker model is no longer available.');
             const runId = run.queue.runId;
             if (task.attempt && !job.correction?.priorRef) throw new Error('Original worker allocation missing. Correction was not sent.');
             const ref = await deps.dispatch(job, () => !stopRequests.has(runId));
@@ -558,7 +575,7 @@ export function createInstantController(deps: InstantControllerDeps) {
       if (draft.concurrency !== request.concurrency) throw new Error('Generate a new plan for the changed worker count.');
       const stillCurrent = () => drafts.get(request.planId) === draft && now() - draft.createdAt <= DRAFT_TTL &&
         profileId() === draft.profileId && request.concurrency <= deps.maxWorkers() &&
-        deps.workerModel() === draft.model && deps.canPump?.() !== false;
+        deps.workerModel(draft.model) === draft.model && deps.canPump?.() !== false;
       if (!stillCurrent()) throw new Error('The Instant model, profile or plan changed. Generate a new plan.');
       if (opening.has(request.planId)) throw new Error('This Instant plan is already starting.');
       // The chat is created only after approval. Keep the provider wait outside
@@ -591,7 +608,7 @@ export function createInstantController(deps: InstantControllerDeps) {
             throw new Error('This plan expired. Generate it again.');
           }
           ensureWorkerCount(request.concurrency);
-          if (deps.workerModel() !== draft.model || deps.canPump?.() === false) throw new Error('The Instant model or app state changed. Generate a new plan.');
+          if (deps.workerModel(draft.model) !== draft.model || deps.canPump?.() === false) throw new Error('The Instant model or app state changed. Generate a new plan.');
           if (current.some(run => run.sessionId === sessionId && !terminal(run.queue))) {
             throw new Error('Finish or cancel this chat’s existing Instant run first.');
           }
@@ -699,7 +716,7 @@ export function createInstantController(deps: InstantControllerDeps) {
         const ref = run.refs[assignmentId] ?? recovered;
         if (deps.recover && (!recovered || recovered.runId !== allocationRunId || recovered.workerId !== workerId)) return false;
         const current = () => deps.canPump?.() !== false && deps.maxWorkers() > 0 &&
-          !stopRequests.has(run.queue.runId) && deps.workerModel() === run.model;
+          !stopRequests.has(run.queue.runId) && deps.workerModel(run.model) === run.model;
         if (!ref || ref.runId !== allocationRunId || ref.workerId !== workerId || !current()) return false;
         if (phase === 'redeem') return true;
         // A durable, single-use permit is the irreversible send boundary. If the receipt is
