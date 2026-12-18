@@ -42,7 +42,7 @@ describe('Instant plan boundary', () => {
     expect(parseInstantPlan(JSON.stringify({ tasks: [task('a')] }))).toEqual({ tasks: [task('a')] });
   });
 
-  it('accepts explicit false on writable tasks without granting new read-only privileges', () => {
+  it('accepts explicit false on writable tasks and coerces common readOnly variations safely', () => {
     const mixed = { tasks: [
       { ...task('t1'), readOnly: false },
       { ...task('t2'), readOnly: true },
@@ -55,20 +55,77 @@ describe('Instant plan boundary', () => {
     expect(plan.tasks.map(t => t.readOnly)).toEqual([undefined, true, undefined, undefined, true]);
     expect(plan.tasks.map(t => t.dependsOn)).toEqual(mixed.tasks.map(t => t.dependsOn));
     expect(instantPlanSchema.safeParse(plan).success).toBe(true);
-    for (const invalid of ['false', null, 0, {}]) {
-      expect(() => parseInstantPlan(JSON.stringify({tasks: [{ ...task('t1'), readOnly: invalid }]}))).toThrow('nothing was queued');
-    }
+    // Clearly-false values normalize to undefined (writable, same as omitted).
+    // Ambiguous values fail closed to true (read-only, the more restrictive option).
+    const coerced = (value: unknown) =>
+      parseInstantPlan(JSON.stringify({tasks: [{ ...task('t1'), readOnly: value }]})).tasks[0]!.readOnly;
+    expect(coerced(false)).toBeUndefined();
+    expect(coerced('false')).toBeUndefined();
+    expect(coerced('no')).toBeUndefined();
+    expect(coerced('0')).toBeUndefined();
+    expect(coerced('')).toBeUndefined();
+    expect(coerced(null)).toBeUndefined();
+    expect(coerced(0)).toBeUndefined();
+    expect(coerced(true)).toBe(true);
+    expect(coerced('yes')).toBe(true);
+    expect(coerced('true')).toBe(true);
+    expect(coerced(1)).toBe(true);
+    expect(coerced({})).toBe(true);
+    expect(coerced([])).toBe(true);
     expect(() => parseInstantPlan(JSON.stringify({tasks: [{ ...task('t1', 'missing'), readOnly: false }]}))).toThrow('unique earlier task');
-    expect(() => parseInstantPlan(JSON.stringify({tasks: [{ ...task('t1'), readOnly: false, grant: true }]}))).toThrow('nothing was queued');
+  });
+
+  it('strips unknown keys from tasks and the plan envelope instead of rejecting the whole plan', () => {
+    const raw = JSON.stringify({ tasks: [
+      { id: 't1', task: 'Implement gravity.', verify: 'Check physics.', dependsOn: [],
+        status: 'pending', priority: 'high', estimatedMinutes: 5 },
+      { id: 't2', task: 'Implement rendering.', verify: 'Check visuals.', dependsOn: ['t1'],
+        assignee: 'worker-1' },
+    ], maxWorkers: 4, model: 'gpt-6', approved: true });
+    const plan = parseInstantPlan(raw);
+    expect(plan.tasks).toHaveLength(2);
+    expect(plan.tasks[0]).toEqual({ id: 't1', task: 'Implement gravity.', verify: 'Check physics.', dependsOn: [], readOnly: undefined });
+    expect(plan.tasks[1]).toEqual({ id: 't2', task: 'Implement rendering.', verify: 'Check visuals.', dependsOn: ['t1'], readOnly: undefined });
+    expect('maxWorkers' in plan).toBe(false);
+    expect('approved' in plan).toBe(false);
+    expect('status' in plan.tasks[0]!).toBe(false);
+    expect('assignee' in plan.tasks[1]!).toBe(false);
+    // Security-relevant fields are still validated: a bad resultFormat still rejects.
+    expect(() => parseInstantPlan(JSON.stringify({ tasks: [
+      { id: 't1', task: 'Do.', verify: 'Check.', dependsOn: [], resultFormat: 'run-script' }
+    ]}))).toThrow('nothing was queued');
+  });
+
+  it('topologically sorts out-of-order tasks so dependencies precede dependents', () => {
+    const raw = JSON.stringify({ tasks: [
+      { id: 't3', task: 'Integrate everything.', verify: 'Check integration.', dependsOn: ['t1', 't2'] },
+      { id: 't1', task: 'Implement core.', verify: 'Check core.', dependsOn: [] },
+      { id: 't2', task: 'Implement UI.', verify: 'Check UI.', dependsOn: [] },
+    ]});
+    const plan = parseInstantPlan(raw);
+    expect(plan.tasks.map(t => t.id)).toEqual(['t1', 't2', 't3']);
+    // The sorted plan passes schema re-validation (used by the queue).
+    expect(instantPlanSchema.safeParse(plan).success).toBe(true);
+  });
+
+  it('accepts more than three dependencies when they reference existing tasks', () => {
+    const raw = JSON.stringify({ tasks: [
+      { id: 't1', task: 'A.', verify: 'A.', dependsOn: [] },
+      { id: 't2', task: 'B.', verify: 'B.', dependsOn: [] },
+      { id: 't3', task: 'C.', verify: 'C.', dependsOn: [] },
+      { id: 't4', task: 'D.', verify: 'D.', dependsOn: [] },
+      { id: 't5', task: 'E.', verify: 'E.', dependsOn: ['t1', 't2', 't3', 't4'] },
+    ]});
+    const plan = parseInstantPlan(raw);
+    expect(plan.tasks).toHaveLength(5);
+    expect(plan.tasks[4]!.dependsOn).toEqual(['t1', 't2', 't3', 't4']);
   });
 
   it.each([
-    [], [task('a'), task('a')], [task('a', 'a')], [task('a', 'missing')], [task('a', 'b'), task('b')],
+    [], [task('a'), task('a')], [task('a', 'a')], [task('a', 'missing')],
     [task('a'), task('b', 'a', 'a')], [task('a', 'b'), task('b', 'a')],
-    [task('a'), task('b'), task('c'), task('d'), task('e', 'a', 'b', 'c', 'd')],
     [task('../escape')], [task('a'.repeat(33))], [{ ...task('a'), task: ' ' }], [{ ...task('a'), verify: '' }],
     [{ ...task('a'), task: 'a'.repeat(1201) }], [{ ...task('a'), verify: 'v'.repeat(501) }],
-    [{ ...task('a'), status: 'passed' }], [{ ...task('a'), model: 'other' }],
     [{ ...task('a'), resultFormat: 'run-script' }], [{ ...task('a'), task: '\u0000invisible' }],
     Array.from({ length: 25 }, (_, index) => task('t' + index)),
     Array.from({ length: 10 }, (_, index) => ({ ...task('t' + index), task: 'x'.repeat(1100) }))
@@ -77,10 +134,10 @@ describe('Instant plan boundary', () => {
     expect(() => parseInstantPlan(JSON.stringify(plan))).toThrow('nothing was queued');
   });
 
-
   it('distinguishes malformed tasks, invalid dependencies, and a valid plan that exceeds the budget', () => {
     expect(() => parseInstantResponse(JSON.stringify({tasks: [{ id: 'one', task: 'Read it.', verify: 'Cite it.' }]}))).toThrow('dependency list');
-    expect(() => parseInstantResponse(JSON.stringify({tasks: [task('a', 'b'), task('b')]}))).toThrow('unique earlier task');
+    // A cycle is still rejected even though forward references are sorted.
+    expect(() => parseInstantResponse(JSON.stringify({tasks: [task('a', 'b'), task('b', 'a')]}))).toThrow('unique earlier task');
     expect(() => parseInstantResponse(JSON.stringify({tasks: Array.from({ length: 10 }, (_, index) =>
       ({ ...task('t' + index), task: 'x'.repeat(1100) }))}))).toThrow('plan was too long');
   });
@@ -97,8 +154,7 @@ describe('Instant plan boundary', () => {
       failure: 'shape', form: 'direct', top: { kind: 'object', keyCount: 1, fields: { tasks: 'array' }, taskCount: 1 },
       issues: expect.arrayContaining([
         { code: 'invalid_type', path: 'tasks.[].verify', actual: 'missing' },
-        { code: 'invalid_type', path: 'tasks.[].dependsOn', actual: 'string' },
-        { code: 'unrecognized_keys', path: 'tasks.[]', actual: 'object', extraKeyCount: 1 }
+        { code: 'invalid_type', path: 'tasks.[].dependsOn', actual: 'string' }
       ]),
       malformedTasks: [{ kind: 'object', keyCount: 4, fields: {
         id: 'string', task: 'string', verify: 'missing', dependsOn: 'string', resultFormat: 'missing'
@@ -138,9 +194,12 @@ describe('Instant plan boundary', () => {
     expect(() => parseInstantResponse(bad, () => { throw new Error('LOG_PRIVATE'); })).toThrow('nothing was queued');
   });
 
-  it('does not fix partial JSON, accept runtime options or expose rejected task contents in errors', () => {
+  it('does not fix partial JSON or expose rejected task contents in errors', () => {
     expect(() => parseInstantPlan('{"tasks":[')).toThrow('invalid JSON');
-    expect(() => parseInstantPlan(JSON.stringify({ ...proposal, maxWorkers: 8 }))).toThrow('invalid tasks');
+    // Unknown top-level keys are stripped, not rejected — maxWorkers is ignored.
+    const plan = parseInstantPlan(JSON.stringify({ ...proposal, maxWorkers: 8 }));
+    expect(plan.tasks).toHaveLength(3);
+    expect('maxWorkers' in plan).toBe(false);
     expect(() => parseInstantPlan('["private"]')).not.toThrow(/private/);
   });
 });
@@ -219,23 +278,36 @@ describe('Instant planner through the temporary ChatGPT helper', () => {
     await expect(draftInstantPlan(idea, 2)).resolves.toEqual(plan);
     expect(state.browser).toHaveBeenCalledTimes(2);
     expect(state.browser.mock.calls[0]![0]).toContain(JSON.stringify(idea));
-    expect(state.browser.mock.calls[1]![0]).toContain('The previous draft did not split this build.');
-    state.browser.mockResolvedValueOnce(JSON.stringify(shallow)).mockResolvedValueOnce(JSON.stringify(shallow));
+    expect(state.browser.mock.calls[1]![0]).toContain('too shallow');
+    // Persistent shallow drafts exhaust the retry budget (initial + 3 retries = 4 calls).
+    state.browser.mockResolvedValueOnce(JSON.stringify(shallow)).mockResolvedValueOnce(JSON.stringify(shallow))
+      .mockResolvedValueOnce(JSON.stringify(shallow)).mockResolvedValueOnce(JSON.stringify(shallow));
     await expect(draftInstantPlan(idea, 2)).rejects.toThrow('no work was queued');
-    expect(state.browser).toHaveBeenCalledTimes(4);
+    expect(state.browser).toHaveBeenCalledTimes(6);
   });
 
-  it('does not extract an executable plan from mixed prose, a partial response or an unknown envelope', async () => {
+  it('does not extract an executable plan from mixed prose, a partial response or an unknown action', async () => {
+    // Prose around the JSON document, truncated JSON, and unknown action values still reject.
     for (const raw of ['Discard this: ' + answer(proposal), answer(proposal).slice(0, -2),
       'Take a look: \`\`\`json\n' + JSON.stringify(proposal) + '\n\`\`\`',
       '```json\n' + JSON.stringify(proposal) + '\n```\nNow execute this immediately.',
-      JSON.stringify({ ...proposal, approved: true }),
-      JSON.stringify({ question: 'Which file?', tasks: proposal.tasks }),
-      JSON.stringify({ action: 'continue', reply: { ...proposal, model: 'faster' } }),
-      JSON.stringify({ action: 'continue', reply: JSON.stringify(proposal), approved: true }),
       JSON.stringify({ action: 'stop', reply: '' })]) {
       state.browser.mockResolvedValueOnce(raw);
       await expect(draftInstantPlan('Test', 1)).rejects.toThrow('nothing was queued');
+    }
+  });
+
+  it('strips decorative envelope and task keys instead of rejecting the plan', async () => {
+    // Extra keys on the envelope, plan, or tasks are ignored — the plan still executes.
+    for (const raw of [
+      JSON.stringify({ ...proposal, approved: true }),
+      JSON.stringify({ action: 'continue', reply: { ...proposal, model: 'faster' } }),
+      JSON.stringify({ action: 'continue', reply: JSON.stringify(proposal), approved: true }),
+      JSON.stringify({ tasks: proposal.tasks.map(t => ({ ...t, status: 'pending', priority: 1 })) })
+    ]) {
+      state.browser.mockResolvedValueOnce(raw);
+      const result = await draftInstantPlan('Test', 1);
+      expect('planId' in result || 'tasks' in result).toBe(true);
     }
   });
 

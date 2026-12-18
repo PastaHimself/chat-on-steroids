@@ -1,5 +1,5 @@
 import { instantWorkerModel } from '../shared/instant-model.js';
-import type { InstantTask } from '../shared/instant-plan.js';
+import { parseInstantReport, type InstantTask } from '../shared/instant-plan.js';
 import type { AgentInfo } from '../shared/session.js';
 import { workerBrief } from '../shared/worker-brief.js';
 import { spawnAgentWorkers } from './agent-admission.js';
@@ -234,21 +234,17 @@ export function instantWorkerOutcome(job: InstantWorkerJob, ref: InstantWorkerRe
   }
   if (!worker.conversationId || worker.silenceParked || !report ||
       (worker.state !== 'sleeping' && worker.state !== 'finished')) return blocked('No confirmed Instant finish report.');
-  const lines = report.split('\n');
-  const changes = lines[1]?.match(/^CHANGES: (.+)$/)?.[1]?.trim();
-  const evidence = lines[2]?.match(/^VALIDATION: (.+)$/)?.[1]?.trim();
-  if (lines[0] === `RESULT: INSTANT_BLOCKED ${job.assignmentId}`) {
-    const reason = lines.at(-1)?.match(/^BLOCKERS: (.+)$/)?.[1]?.trim();
+  const parsed = parseInstantReport(report, job.assignmentId);
+  if (parsed.kind === 'blocked') {
+    const reason = parsed.blocker;
     return blocked(reason && reason.toLowerCase() !== 'none'
       ? reason.slice(0, 1000)
       : 'The worker reported a blocker without a usable reason. See the worker chat.');
   }
-  if (lines.length !== 4 || lines[0] !== `RESULT: INSTANT_DONE ${job.assignmentId}` ||
-      !changes || !evidence || /^<.*>$/.test(changes) || /^<.*>$/.test(evidence) || lines[3] !== 'BLOCKERS: none' ||
-      /^(?:failed|blocked|unverified|denied|refused|not (?:checked|run|verified)|none|n\/a)(?:\W|$)/i.test(evidence)) {
+  if (parsed.kind === 'invalid') {
     return blocked('Missing or invalid Instant completion evidence. Review the worker chat.');
   }
-  return { status: 'done', result: job.task.resultFormat === 'json-object' ? changes : report };
+  return { status: 'done', result: job.task.resultFormat === 'json-object' ? parsed.changes! : report };
 }
 
 export async function cancelInstantWorker(job: InstantWorkerJob, ref: InstantWorkerRef): Promise<void> {

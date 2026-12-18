@@ -1795,6 +1795,25 @@ message. A matching native first-message receipt, recorded session, project and 
 agree before the queue can start. No chosen or ambient alternate chat and no replay after an
 ambiguous send. The effective model, scope and worker cap stay binding. See [Instant Mode](docs/instant-mode.md).
 
+**Planner output tolerance (2026-12 audit).** Real Instant models produce messy JSON. The plan
+parser strips unknown keys from tasks and the envelope instead of rejecting the whole plan
+(security-relevant fields — id, task, verify, dependsOn, resultFormat, readOnly — stay strict).
+`readOnly` accepts booleans and common string/number variants: clearly-false values normalize to
+omitted (writable), ambiguous values fail closed to `true` (read-only). Tasks are topologically
+sorted so dependencies always precede dependents; out-of-order arrays are accepted, cycles and
+missing references are still rejected. Up to 8 dependencies per task (was 3). Build requests that
+produce shallow plans get up to 3 retry attempts with specific quality feedback
+(`instantPlanQualityIssue`) before the plan is refused.
+
+**Worker report tolerance (2026-12 audit).** `parseInstantReport` (shared, used by both the
+main-process outcome check and the renderer projection) finds the `RESULT:` marker anywhere in
+the report, not just line 0, and extracts `CHANGES:`/`VALIDATION:`/`BLOCKERS:` from the lines
+that follow. Leading/trailing prose and reordered fields are tolerated. The assignment id must
+still match exactly. Queue evidence limit is 8,000 chars (was 4,000); notes are 2,000.
+`fitInstantTerminalReport` keeps a long `INSTANT_DONE` report's DONE status — CHANGES is
+truncated with a pointer to the worker chat while VALIDATION and BLOCKERS are preserved —
+instead of converting it to BLOCKED. Long `INSTANT_BLOCKED` reports keep their actual blocker.
+
 **Intent:** the user can send, correct, schedule and inspect work without losing authored text
 or duplicating a message after an ambiguous browser outcome. One outbox owns all delivery.
 

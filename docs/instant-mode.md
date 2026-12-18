@@ -22,6 +22,25 @@ starts while you are drafting or reviewing.
   prime can summarize finished results; its summary does not verify actions
   or approve new work.
 
+## Planner and report tolerance
+
+Instant models produce messy output. The app tolerates common variations
+without weakening security:
+
+- **Plan JSON**: unknown keys (status, priority, assignee, …) are stripped,
+  not rejected. `readOnly` accepts `true`/`false`/`"yes"`/`"no"`/`0`/`1`;
+  ambiguous values fail closed to read-only. Tasks are topologically sorted,
+  so out-of-order dependency lists work. Cycles and missing references are
+  still refused.
+- **Decomposition**: build requests that produce a single large task are
+  retried up to 3 times with specific structural feedback before being refused.
+- **Worker reports**: the `RESULT:` marker is found anywhere in the report,
+  not just the first line. Leading/trailing prose and reordered
+  `CHANGES:`/`VALIDATION:`/`BLOCKERS:` fields are tolerated. Reports up to
+  8,000 characters are stored; longer DONE reports are truncated with a
+  pointer to the worker chat while keeping their evidence lines. Long BLOCKED
+  reports keep their actual blocker reason.
+
 ## Settings
 
 - **Settings → Workers → Maximum Instant workers** controls the number of

@@ -252,10 +252,13 @@ export function createInstantController(deps: InstantControllerDeps) {
       catch { result = { status: 'blocked', result: 'Worker result could not be verified. Nothing is resent.' }; }
       if (result.status === 'running') continue;
       const report = result.result.trim();
-      if (result.status === 'blocked' || !report || report.length > 4000) {
-        const note = report.length > 4000 ? 'The worker result exceeded the verification limit.'
+      // Reports up to the queue evidence limit (8000) are stored whole. Longer reports
+      // from a blocked worker keep their blocker; longer done reports are fitted by the
+      // broker before they reach here, so this is a final safety net, not the normal path.
+      if (result.status === 'blocked' || !report || report.length > 8000) {
+        const note = report.length > 8000 ? 'The worker result exceeded the verification limit. Open the worker chat for the full report.'
           : report || 'The worker did not report a usable result.';
-        run = { ...run, queue: blockInstantTask(run.queue, task.dispatchId, note) };
+        run = { ...run, queue: blockInstantTask(run.queue, task.dispatchId, note.slice(0, 2000)) };
       } else {
         const queue = reportInstantTask(run.queue, task.dispatchId, task.workerId, report);
         // Persist the report before a possibly asynchronous checker so recovery never invents success.

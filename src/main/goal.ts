@@ -47,7 +47,7 @@ import { requestBrowserDecision, authorizeBrowserHelperRetry } from './session/i
 import { goalErrorKey, goalErrorMessage } from '../shared/goal-errors.js';
 import { userPromptText } from '../shared/user-prompt.js';
 import { MAX_TASK_REQUEST_CHARS, planProgressText, taskRequestProblem, type TaskProgressUpdate } from '../shared/task-progress.js';
-import { instantPlannerPrompt, instantWorkerCountSchema, parseInstantResponse, requiresInstantHandoffs, hasInstantHandoffs, parseInstantPrimeSummary, parseInstantTaskVerdict, type InstantNonPlan, type InstantPlan, type InstantTask } from '../shared/instant-plan.js';
+import { instantPlannerPrompt, instantWorkerCountSchema, parseInstantResponse, requiresInstantHandoffs, hasInstantHandoffs, instantPlanQualityIssue, parseInstantPrimeSummary, parseInstantTaskVerdict, type InstantNonPlan, type InstantPlan, type InstantTask } from '../shared/instant-plan.js';
 import { TaskRequestError } from './task-request.js';
 import { redactSecretText } from './redaction.js';
 import type { InstantTaskReviewInput, InstantTaskVerdict } from './instant-controller.js';
@@ -2692,11 +2692,23 @@ export async function draftInstantPlan(
     await requestInstantPrime(promptText, model, signal), diagnostic =>
       logWarn('instant: planner reply rejected ' + JSON.stringify(diagnostic)));
   let decision = await modelReply(question);
-  if (decision.action === 'continue' && requiresInstantHandoffs(prompt) && !hasInstantHandoffs(decision.plan)) {
-    // Only reconsider a positively received but too-shallow draft, never resend a timed-out model turn.
-    decision = await modelReply(question + '\n\nThe previous draft did not split this build. Return 3–7 concrete tasks with approved-result handoffs, including a final check. Use two independent lanes initially when the scope genuinely allows it.');
+  // For requests that need decomposition, retry with specific quality feedback.
+  // Up to 3 attempts: the first retry names the structural problem, the second
+  // gives a concrete example shape. Never resend a timed-out or rejected turn.
+  if (decision.action === 'continue' && requiresInstantHandoffs(prompt)) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const issue = instantPlanQualityIssue(decision.plan, prompt);
+      if (!issue && hasInstantHandoffs(decision.plan)) break;
+      const feedback = issue ?? 'The plan needs more structure: add dependency edges between tasks and a final verification step.';
+      const retryPrompt = attempt === 0
+        ? question + `\n\nThe previous draft was too shallow: ${feedback} Return 3–7 concrete tasks with approved-result handoffs, including a final integration and verification task. Use two independent lanes initially when the scope genuinely allows it.`
+        : question + `\n\nThe previous draft was still too shallow: ${feedback}\n\nExample shape for a build request:\n{"tasks":[{"id":"t1","task":"Implement the core module (one file, one responsibility).","verify":"Name the file and its key export.","dependsOn":[]},{"id":"t2","task":"Write acceptance tests for the core module.","verify":"List the test cases and expected results.","dependsOn":[],"readOnly":true},{"id":"t3","task":"Build the UI layer using the accepted core module.","verify":"Name the entry point and how it uses the core.","dependsOn":["t1"]},{"id":"t4","task":"Integrate all parts and run the acceptance tests.","verify":"Report which tests passed and any that could not run.","dependsOn":["t2","t3"]}]}`;
+      decision = await modelReply(retryPrompt);
+      if (decision.action !== 'continue') break;
+    }
     if (decision.action === 'continue' && !hasInstantHandoffs(decision.plan)) {
-      throw new Error('The Instant Prime did not split this build into usable handoffs; no work was queued.');
+      const issue = instantPlanQualityIssue(decision.plan, prompt);
+      throw new Error(`The Instant Prime did not split this build into usable handoffs${issue ? ': ' + issue : ''}; no work was queued.`);
     }
   }
   if (decision.action !== 'continue') {
