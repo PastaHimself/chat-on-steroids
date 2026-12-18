@@ -114,8 +114,11 @@ describe('Instant assignment queue', () => {
   it('keeps a failed check blocked when another worker finishes; never accepts empty or oversized proof', () => {
     const first = claimInstantTask(approved(), 0, 'one')!.queue;
     const running = claimInstantTask(first, 0, 'two')!.queue;
-    for (const invalid of ['  ', 'x'.repeat(4001)]) {
+    // Reports up to 8000 chars are stored; notes up to 2000. Empty or beyond-limit values block.
+    for (const invalid of ['  ', 'x'.repeat(8001)]) {
       expect(reportInstantTask(running, 'run:a', 'one', invalid).status).toBe('blocked');
+    }
+    for (const invalid of ['  ', 'x'.repeat(8001)]) {
       expect(reviewInstantTask(report(running), 'run:a', true, invalid).status).toBe('blocked');
     }
     const blocked = reviewInstantTask(report(running), 'run:a', false, 'No citation');

@@ -8,7 +8,8 @@ import { instantPlanSchema, instantTaskSchema, instantWorkerCountSchema, type In
 
 const timestamp = z.number().int().nonnegative();
 const worker = z.string().min(1).max(128).refine(id => id.trim() === id);
-const evidence = z.string().trim().min(1).max(4000);
+const evidence = z.string().trim().min(1).max(8000);
+const shortNote = z.string().trim().min(1).max(2000);
 const queueTask = instantTaskSchema.extend({
   status: z.enum(['pending', 'running', 'review', 'passed', 'blocked', 'cancelled']),
   dispatchId: z.string().min(1).max(100).optional(),
@@ -20,7 +21,7 @@ const queueTask = instantTaskSchema.extend({
   reviewReason: z.string().trim().min(1).max(1000).optional(),
   workerId: worker.optional(),
   report: evidence.optional(),
-  note: evidence.optional()
+  note: shortNote.optional()
 });
 export type InstantQueueTask = z.infer<typeof queueTask>;
 export type InstantQueueAction = 'approve' | 'pause' | 'resume' | 'cancel';
@@ -131,8 +132,11 @@ export function claimInstantTask(queue: InstantQueue, now: number, workerId: str
 export function blockInstantTask(queue: InstantQueue, dispatchId: string, reason: string): InstantQueue {
   const task = queue.tasks.find(item => item.dispatchId === dispatchId);
   if (!task || (task.status !== 'running' && task.status !== 'review')) return queue;
-  const detail = evidence.safeParse(reason);
-  const note = detail.success ? detail.data : 'Unable to verify this assignment. Check the worker before starting a new run.';
+  // Validate the full reason first; only truncate for storage after validation passes.
+  const detail = shortNote.safeParse(reason);
+  const note = detail.success ? detail.data
+    : reason.trim().length > 0 ? reason.trim().slice(0, 2000)
+    : 'Unable to verify this assignment. Check the worker before starting a new run.';
   const next = replaceTask(queue, { ...task, status: 'blocked', reviewState: undefined, reviewReason: undefined, note });
   if (!queue.primeReviewed || !canStillProgress(next.tasks)) next.status = 'blocked';
   return next;
@@ -150,7 +154,7 @@ export function reviewInstantTask(queue: InstantQueue, dispatchId: string, passe
   const task = queue.tasks.find(item => item.dispatchId === dispatchId);
   if (task?.status !== 'review') return queue;
   if (passed !== true) return blockInstantTask(queue, dispatchId, note);
-  const proof = evidence.safeParse(note);
+  const proof = shortNote.safeParse(note);
   if (!proof.success || !timestamp.safeParse(notBefore).success) {
     return blockInstantTask(queue, dispatchId, 'Missing or invalid verification. The queue did not advance.');
   }

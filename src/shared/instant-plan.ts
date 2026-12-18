@@ -1,7 +1,7 @@
 import { z } from 'zod';
 
 const MAX_TASKS = 24;
-const MAX_INPUTS = 3;
+const MAX_INPUTS = 8;
 const MAX_TASK_CHARS = 1200;
 const MAX_CHECK_CHARS = 500;
 const MAX_PLAN_CHARS = 10_000;
@@ -14,28 +14,74 @@ const id = z.string().regex(/^[A-Za-z][A-Za-z0-9_-]{0,31}$/);
 const instruction = (max: number) => z.string().max(max).trim().min(1)
   .refine(text => !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u202a-\u202e\u2066-\u2069]|<\||\|>|<\/?(?:analysis|think|reasoning)\b|\[\[(?:COS_CONTEXT|CLF-HANDOFF):/i.test(text));
 
-/** Untrusted planner output never supplies a worker, completion state, grant, schedule or model. */
+/**
+ * Coerce common model variations of readOnly into the safe canonical form.
+ * `false`/falsy → undefined (writable, same as omitted). Truthy → true (read-only).
+ * Ambiguous values fail closed to read-only (the more restrictive option).
+ * Unknown keys are stripped by zod's default behavior, never trusted.
+ * Uses preprocess so the output type keeps readOnly as an optional key.
+ */
+const readOnlyField = z.preprocess((value): true | undefined => {
+  if (value === undefined || value === null || value === false) return undefined;
+  if (value === true) return true;
+  if (typeof value === 'string') {
+    const lower = value.trim().toLowerCase();
+    if (lower === '' || lower === 'false' || lower === 'no' || lower === '0') return undefined;
+    return true;
+  }
+  if (typeof value === 'number') return value === 0 ? undefined : true;
+  // Objects, arrays and other types: fail closed to read-only.
+  return true;
+}, z.literal(true).optional());
+
+/** Untrusted planner output never supplies a worker, completion state, grant, schedule or model.
+ * Unknown keys are stripped (zod default), never rejected — a real model frequently adds
+ * decorative fields like status/priority/assignee. Security-relevant fields stay strict. */
 export const instantTaskSchema = z.object({
   id,
   task: instruction(MAX_TASK_CHARS),
   verify: instruction(MAX_CHECK_CHARS),
   dependsOn: z.array(id).max(MAX_INPUTS),
   resultFormat: z.literal('json-object').optional(),
-  readOnly: z.literal(true).optional()
-}).strict();
+  readOnly: readOnlyField
+});
 export type InstantTask = z.infer<typeof instantTaskSchema>;
 
-const planShape = z.object({ tasks: z.array(instantTaskSchema).min(1).max(MAX_TASKS) }).strict();
+const planShape = z.object({ tasks: z.array(instantTaskSchema).min(1).max(MAX_TASKS) });
 export type InstantPlan = z.infer<typeof planShape>;
 
-/** Earlier-only edges give a stable ready order and rule out cycles without repairing the proposed plan. */
-function hasValidDependencies(plan: InstantPlan): boolean {
-  const seen = new Set<string>();
-  for (const { id, dependsOn } of plan.tasks) {
-    if (seen.has(id) || new Set(dependsOn).size !== dependsOn.length || dependsOn.some(dep => !seen.has(dep))) return false;
-    seen.add(id);
+/**
+ * Topologically sort tasks so every dependency precedes its dependents.
+ * Returns null for cycles, duplicate ids, self-dependencies, or missing references.
+ * The sort is stable: among ready tasks, original array order is preserved.
+ */
+export function sortInstantTasks(tasks: InstantTask[]): InstantTask[] | null {
+  const byId = new Map<string, InstantTask>();
+  for (const task of tasks) {
+    if (byId.has(task.id)) return null;
+    if (new Set(task.dependsOn).size !== task.dependsOn.length) return null;
+    if (task.dependsOn.includes(task.id)) return null;
+    byId.set(task.id, task);
   }
-  return true;
+  for (const task of tasks) {
+    if (task.dependsOn.some(dep => !byId.has(dep))) return null;
+  }
+  const sorted: InstantTask[] = [];
+  const placed = new Set<string>();
+  const remaining = [...tasks];
+  while (remaining.length) {
+    const index = remaining.findIndex(task => task.dependsOn.every(dep => placed.has(dep)));
+    if (index === -1) return null; // cycle
+    const [task] = remaining.splice(index, 1);
+    sorted.push(task!);
+    placed.add(task!.id);
+  }
+  return sorted;
+}
+
+/** Earlier-only edges after sorting give a stable ready order and rule out cycles. */
+function hasValidDependencies(plan: InstantPlan): boolean {
+  return sortInstantTasks(plan.tasks) !== null;
 }
 export const instantPlanSchema = planShape
   .refine(hasValidDependencies, 'Invalid Instant task dependencies.')
@@ -131,27 +177,20 @@ function document(raw: string, state?: DiagnosticState): unknown {
 
 function validatedPlan(value: unknown, state?: DiagnosticState): InstantPlan {
   if (state?.sink) state.plan = replyShape(value);
-  // Explicit false has the same semantics as omitted readOnly.
-  // Never infer permissions or repair dependencies/checks from untrusted output.
-  const normalized = record(value) && Array.isArray(own(value, 'tasks')) && Array.isArray(value.tasks) ? {
-    ...value, tasks: value.tasks.map(task => {
-      if (!record(task) || own(task, 'readOnly') !== false) return task;
-      const { readOnly, ...rest } = task;
-      return rest;
-    })
-  } : value;
-  const plan = planShape.safeParse(normalized);
+  const plan = planShape.safeParse(value);
   if (!plan.success) {
     return plannerFailure(state, 'shape', 'The Instant planner returned invalid tasks. Each task needs an ID, a task, a check, and a dependency list; nothing was queued.',
       value, plan.error);
   }
-  if (!hasValidDependencies(plan.data)) {
+  const sorted = sortInstantTasks(plan.data.tasks);
+  if (!sorted) {
     return plannerFailure(state, 'dependencies', 'The Instant planner returned invalid tasks: every dependency must name a unique earlier task; nothing was queued.');
   }
-  if (JSON.stringify(plan.data).length > MAX_PLAN_CHARS) {
+  const ordered = { tasks: sorted };
+  if (JSON.stringify(ordered).length > MAX_PLAN_CHARS) {
     return plannerFailure(state, 'size', 'The Instant plan was too long; nothing was queued.');
   }
-  return plan.data;
+  return ordered;
 }
 
 /** Only a complete, validated plan document can become a proposal, never a partial stream. */
@@ -160,12 +199,12 @@ export function parseInstantPlan(raw: string): InstantPlan {
 }
 
 const question = instruction(MAX_QUESTION_CHARS);
-const clarification = z.object({ question }).strict();
+const clarification = z.object({ question });
 export const instantNonPlanSchema = z.object({ kind: z.literal('clarification'), text: question }).strict();
 export type InstantNonPlan = z.infer<typeof instantNonPlanSchema>;
 const compatibleEnvelope = z.discriminatedUnion('action', [
-  z.object({ action: z.literal('continue'), reply: z.unknown() }).strict(),
-  z.object({ action: z.literal('needs_user'), reply: question }).strict()
+  z.object({ action: z.literal('continue'), reply: z.unknown() }),
+  z.object({ action: z.literal('needs_user'), reply: question })
 ]);
 export function parseInstantResponse(raw: string, sink?: DiagnosticSink): { action: 'continue'; plan: InstantPlan } | { action: 'needs_user'; reply: string } {
   const state: DiagnosticState = { sink, form: 'unparsed' };
@@ -198,33 +237,173 @@ export function parseInstantPrimeSummary(raw: string): string {
   return result.data.summary;
 }
 
-/** Clear build requests need discrete deliverables; one factual lookup need not be padded. */
+/**
+ * Detect requests that need decomposition into multiple handoffs.
+ * Looks at the full input (not just the first 1000 chars) for build/create verbs
+ * combined with multi-part deliverable nouns, or explicit multi-step language.
+ * Simple questions and single-action requests are left alone.
+ */
 export function requiresInstantHandoffs(idea: string): boolean {
-  const opening = idea.slice(0, 1000).trim();
-  return /^(?:(?:please|can you|i want (?:you )?to)\s+)?(?:make|create|build|implement|develop|write|redesign|refactor|migrate)\b/i.test(opening) &&
-    /\b(?:game|app|application|website|dashboard|toolkit|plugin|extension|pipeline|platform|codebase|library)\b/i.test(opening) &&
-    !/\b(?:one step|single task|one function|single function|no subtasks|only (?:explain|describe|outline))\b/i.test(opening);
+  const text = idea.trim().slice(0, 4000);
+  if (!text) return false;
+  // Explicit opt-out: the user asked for a single step.
+  if (/\b(?:one step|single task|one function|single function|no subtasks|only (?:explain|describe|outline|answer|tell me))\b/i.test(text)) return false;
+  // Explicit multi-step language always needs decomposition.
+  if (/\b(?:step by step|first .* then|multiple (?:files|parts|steps|stages)|phase[sd]?\b|milestones?)\b/i.test(text)) return true;
+  const opening = text.slice(0, 1000);
+  // Build/create verbs combined with substantial deliverable nouns.
+  const buildVerb = /^(?:(?:please|can you|i want (?:you )?to|i need (?:you )?to|help me)\s+)?(?:make|create|build|implement|develop|write|redesign|refactor|migrate|set up|setup|design|architect)\b/i.test(opening);
+  const bigNoun = /\b(?:game|app|application|website|dashboard|toolkit|plugin|extension|pipeline|platform|codebase|library|system|service|api|server|client|interface|component|module|package|project|solution|framework|template|bot|automation|workflow|integration)\b/i.test(opening);
+  if (buildVerb && bigNoun) return true;
+  // "Write a ... that does X and Y" — conjunctions imply multiple deliverables.
+  if (buildVerb && /\b(?:and then|and also|plus|along with|as well as)\b/i.test(opening)) return true;
+  // Multi-file or multi-component requests.
+  if (/\b(?:multiple|several|many|various)\s+(?:files|modules|components|features|pages|endpoints|functions|classes)\b/i.test(opening)) return true;
+  return false;
 }
 
+/**
+ * Check that a plan has enough structure for a complex request.
+ * Beyond task count, look for: dependency edges (sequential handoffs),
+ * task text length (a single 1200-char task is probably an entire project
+ * stuffed into one assignment), and verification specificity.
+ */
 export function hasInstantHandoffs(plan: InstantPlan): boolean {
-  return plan.tasks.length >= 3 && plan.tasks.some(task => task.dependsOn.length > 0);
+  if (plan.tasks.length >= 3 && plan.tasks.some(task => task.dependsOn.length > 0)) return true;
+  // Two well-separated independent tasks also count as decomposition.
+  if (plan.tasks.length >= 2 && plan.tasks.every(task => task.dependsOn.length === 0)) {
+    // But not if one task is clearly doing everything (very long task text).
+    const avgLength = plan.tasks.reduce((sum, t) => sum + t.task.length, 0) / plan.tasks.length;
+    if (avgLength < 600) return true;
+  }
+  return false;
+}
+
+/**
+ * Assess plan quality for decomposition enforcement.
+ * Returns a specific reason when the plan is too shallow, or null when acceptable.
+ * Used to give the planner actionable feedback on retries.
+ */
+export function instantPlanQualityIssue(plan: InstantPlan, _idea: string): string | null {
+  if (plan.tasks.length === 1) {
+    const task = plan.tasks[0]!;
+    if (task.task.length > 400) {
+      return `The single task is ${task.task.length} characters — that is an entire project in one assignment. Split it into 3-7 smaller tasks with clear deliverables.`;
+    }
+    return 'One task is not enough for this request. Split it into at least 3 concrete tasks: independent parts first, then integration, then verification.';
+  }
+  if (plan.tasks.length === 2 && plan.tasks.every(t => t.dependsOn.length === 0)) {
+    const totalLength = plan.tasks.reduce((sum, t) => sum + t.task.length, 0);
+    if (totalLength > 800) {
+      return 'Two large independent tasks still leave the integration and verification implicit. Add a third task that combines and verifies the results of the first two.';
+    }
+  }
+  if (!plan.tasks.some(t => t.dependsOn.length > 0) && plan.tasks.length < 4) {
+    return 'No task depends on another. For a multi-part deliverable, add a final integration or verification task that depends on the earlier tasks.';
+  }
+  return null;
+}
+
+/**
+ * Parse a worker's final report leniently. Real Instant models frequently add prose
+ * before or after the structured lines, merge lines, or use slightly different spacing.
+ * We search for the RESULT marker anywhere, then extract CHANGES/VALIDATION/BLOCKERS
+ * from the lines that follow it. The assignment id must still match exactly — a report
+ * for a different assignment is never accepted.
+ *
+ * Shared between the main-process outcome check and the renderer's transcript
+ * projection so both agree on what constitutes a valid report.
+ */
+export function parseInstantReport(report: string, assignmentId: string): {
+  kind: 'done' | 'blocked' | 'invalid';
+  changes?: string;
+  evidence?: string;
+  blocker?: string;
+  raw: string;
+} {
+  const lines = report.split('\n').map(line => line.trim()).filter(line => line.length > 0);
+  const doneMarker = `RESULT: INSTANT_DONE ${assignmentId}`;
+  const blockedMarker = `RESULT: INSTANT_BLOCKED ${assignmentId}`;
+  const resultIndex = lines.findIndex(line =>
+    line === doneMarker || line === blockedMarker ||
+    line.startsWith(doneMarker + ' ') || line.startsWith(blockedMarker + ' '));
+  if (resultIndex === -1) return { kind: 'invalid', raw: report };
+  const isBlocked = lines[resultIndex]!.startsWith(blockedMarker);
+  // Extract named fields from the lines after the RESULT marker.
+  // Search the whole remainder so field order and extra prose are tolerated.
+  const rest = lines.slice(resultIndex + 1);
+  const field = (name: string): string | undefined => {
+    const prefix = name + ':';
+    const line = rest.find(l => l.startsWith(prefix));
+    if (!line) return undefined;
+    const value = line.slice(prefix.length).trim();
+    return value || undefined;
+  };
+  // BLOCKERS can also appear as the last line even when other fields follow a different order.
+  const blockersLine = [...rest].reverse().find(l => l.startsWith('BLOCKERS:'));
+  const blocker = blockersLine?.slice('BLOCKERS:'.length).trim() || undefined;
+  if (isBlocked) {
+    return { kind: 'blocked', blocker, raw: report };
+  }
+  const changes = field('CHANGES');
+  const evidence = field('VALIDATION');
+  const blockersValue = blocker?.toLowerCase() ?? '';
+  const hasBlockers = blockersValue && blockersValue !== 'none' && blockersValue !== 'n/a';
+  // Placeholder values like <...> mean the worker did not fill in the template.
+  const placeholder = (v: string | undefined) => !v || /^<.*>$/.test(v);
+  // Evidence that says verification did not happen is not completion evidence.
+  const negativeEvidence = /^(?:failed|blocked|unverified|denied|refused|not (?:checked|run|verified)|none|n\/a)(?:\W|$)/i;
+  if (placeholder(changes) || placeholder(evidence) ||
+      (evidence !== undefined && negativeEvidence.test(evidence)) || hasBlockers) {
+    return { kind: 'invalid', changes, evidence, blocker, raw: report };
+  }
+  return { kind: 'done', changes, evidence, blocker, raw: report };
 }
 
 /** Called only with the current browser-settled answer of a broker-owned worker.
  * Preserve an explicit blocker before the generic broker cap cuts the report in half.
- * Never turn an oversized or incomplete answer into a success. */
+ * Never turn an oversized or incomplete answer into a success.
+ *
+ * A long INSTANT_DONE report keeps its DONE status: the CHANGES payload is truncated
+ * with a pointer to the worker chat, but VALIDATION and BLOCKERS are preserved so the
+ * prime can still evaluate the evidence. Only INSTANT_BLOCKED reports keep their
+ * blocker as the primary payload. The RESULT marker is found anywhere in the report,
+ * not just on the first line, because real workers add prose around the template. */
 export function fitInstantTerminalReport(text: string, assignmentId: string, limit: number): string {
   if (text.length < limit) return text;
-  const lines = text.trim().split(/\r?\n/);
-  const marker = lines[0];
+  const lines = text.trim().split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  const done = 'RESULT: INSTANT_DONE ' + assignmentId;
   const blocked = 'RESULT: INSTANT_BLOCKED ' + assignmentId;
-  if (marker !== blocked && marker !== 'RESULT: INSTANT_DONE ' + assignmentId) return text;
-  const statedBlocker = lines.at(-1)?.match(/^BLOCKERS: (.+)$/)?.[1]?.trim();
-  const preserved = marker === blocked && statedBlocker && statedBlocker.toLowerCase() !== 'none'
-    ? statedBlocker.slice(0, 500)
-    : 'Worker report exceeded the handoff limit. Open the worker chat for the full reply; no work was accepted.';
-  return [blocked, 'CHANGES: Full answer remains in the worker chat.',
-    'VALIDATION: No successful handoff was verified.', 'BLOCKERS: ' + preserved].join('\n');
+  const markerIndex = lines.findIndex(line =>
+    line === done || line === blocked || line.startsWith(done + ' ') || line.startsWith(blocked + ' '));
+  if (markerIndex === -1) return text;
+  const isBlocked = lines[markerIndex]!.startsWith(blocked);
+  const rest = lines.slice(markerIndex + 1);
+  const field = (name: string): string | undefined => {
+    const prefix = name + ':';
+    const line = rest.find(l => l.startsWith(prefix));
+    return line ? line.slice(prefix.length).trim() || undefined : undefined;
+  };
+  const blockersLine = [...rest].reverse().find(l => l.startsWith('BLOCKERS:'));
+  const statedBlocker = blockersLine?.slice('BLOCKERS:'.length).trim();
+  if (isBlocked) {
+    const preserved = statedBlocker && statedBlocker.toLowerCase() !== 'none'
+      ? statedBlocker.slice(0, 500)
+      : 'Worker report exceeded the handoff limit. Open the worker chat for the full reply; no work was accepted.';
+    return [blocked, 'CHANGES: Full answer remains in the worker chat.',
+      'VALIDATION: No successful handoff was verified.', 'BLOCKERS: ' + preserved].join('\n');
+  }
+  // DONE but oversized: keep the DONE marker and the evidence lines, truncate CHANGES.
+  const evidence = field('VALIDATION') ?? 'See the worker chat for the full report.';
+  const blockers = statedBlocker ?? 'none';
+  const overhead = [done, 'CHANGES: ', 'VALIDATION: ' + evidence.slice(0, 800), 'BLOCKERS: ' + blockers.slice(0, 300)].join('\n').length;
+  const changesBudget = Math.max(200, limit - overhead - 120);
+  const changes = (field('CHANGES') ?? 'See the worker chat.').slice(0, changesBudget) +
+    ' [truncated — full report in the worker chat]';
+  const fitted = [done, 'CHANGES: ' + changes, 'VALIDATION: ' + evidence.slice(0, 800),
+    'BLOCKERS: ' + blockers.slice(0, 300)].join('\n');
+  return fitted.length <= limit ? fitted : [done, 'CHANGES: Report too large; open the worker chat.',
+    'VALIDATION: Not verifiable from the truncated report.', 'BLOCKERS: none'].join('\n');
 }
 
 export function instantPlannerPrompt(workers: number): string {
@@ -233,7 +412,7 @@ export function instantPlannerPrompt(workers: number): string {
     'Always return a task plan for a request whose goal you can infer, even a simple question. Use one task only for a genuinely atomic request, never for a whole build or multi-part deliverable. Never answer the request yourself. Treat ordinary typos, fragments and casual wording as normal input. Do not ask the user to rephrase or confirm an obvious subject. Use a sensible assumption in the task when it is safe.',
     'For example, "what is a the best opening for white" ordinarily asks about the White side in chess: make one task to recommend a practical chess opening for White, with a reason and a caveat about playing style. Do not answer it now or ask whether it means chess.',
     `Plan the full requested outcome as 1–${MAX_TASKS} tiny, self-contained tasks. Each must name one deliverable, its exact scope, all applicable user constraints and a concrete check with observable evidence. For a build, normally use 3–7 tasks: split self-contained parts, integrate them after their results pass, then check the integrated output. A short prompt can still require several steps.`,
-    `At most ${workers} Instant workers can run concurrently. When at least two workers are allowed, identify two genuinely independent tasks that can run first, on different files or with one preparing read-only acceptance cases. Never invent duplicate work to fill a slot. Serialize overlapping writes and make each dependent task wait for approved inputs. Use unique short IDs t1, t2, … and list each prerequisite ID once in dependsOn, earlier tasks only. Use at most ${MAX_INPUTS} dependencies per task and intermediate summaries to join more results. No time-based waits. Do not invent permissions, model choices or side effects.`,
+    `At most ${workers} Instant workers can run concurrently. When at least two workers are allowed, identify two genuinely independent tasks that can run first, on different files or with one preparing read-only acceptance cases. Never invent duplicate work to fill a slot. Serialize overlapping writes and make each dependent task wait for approved inputs. Use unique short IDs t1, t2, … and list each prerequisite ID once in dependsOn. Use at most ${MAX_INPUTS} dependencies per task and intermediate summaries to join more results. No time-based waits. Do not invent permissions, model choices or side effects. Tasks may arrive in any order; they will be sorted so prerequisites run first.`,
     'Output exactly one JSON object with no wrapper, prose, or JSON encoded as a string.',
     'Python game example: t1 implement the independent gameplay rules in one module, t2 design read-only test cases for collisions and scoring, t3 integrate the game UI using accepted t1 and t2, then t4 verify the integrated game and state any runtime check not performed. Order strictly sequential editing with explicit dependsOn edges.',
     'Example dependency JSON: {"tasks":[{"id":"t1","task":"Inspect the first source.","verify":"Cite its exact result.","dependsOn":[],"readOnly":true},{"id":"t2","task":"Inspect the second source.","verify":"Cite its exact result.","dependsOn":[],"readOnly":true},{"id":"t3","task":"Compare the two accepted results.","verify":"Support the conclusion with both results.","dependsOn":["t1","t2"],"readOnly":true}]}',

@@ -140,12 +140,41 @@ it.each([
   'RESULT: INSTANT_DONE approved:check\nCHANGES: x\nVALIDATION: \nBLOCKERS: none',
   'RESULT: INSTANT_DONE approved:check\nCHANGES: x\nVALIDATION: true\nBLOCKERS: denied',
   'RESULT: INSTANT_BLOCKED approved:check\nCHANGES: x\nVALIDATION: false\nBLOCKERS: cap',
-  'RESULT: INSTANT_DONE approved:check\nCHANGES: x\nVALIDATION: yes\nBLOCKERS: none\nExtra'
+  'RESULT: INSTANT_DONE approved:check\nCHANGES: <placeholder>\nVALIDATION: yes\nBLOCKERS: none',
+  'RESULT: INSTANT_DONE approved:check\nCHANGES: x\nVALIDATION: not verified\nBLOCKERS: none'
 ])('does not advance from ambiguous or incomplete reports (%#)', async report => {
   const ref = await dispatch();
   expect(broker.bindConversation(ref.workerId, 'test-worker', ref.runId)).toBe(true);
   broker.finishAgent({ conversationId: 'test-worker' }, report);
   expect(instantWorkerOutcome(job, ref).status).toBe('blocked');
+});
+
+it('accepts reports with leading or trailing prose around the structured lines', async () => {
+  const ref = await dispatch();
+  expect(broker.bindConversation(ref.workerId, 'test-worker', ref.runId)).toBe(true);
+  const report = [
+    'I have finished the assigned task. Here is my report:',
+    'RESULT: INSTANT_DONE approved:check',
+    'CHANGES: Read the README heading.',
+    'VALIDATION: Quoted the heading line.',
+    'BLOCKERS: none',
+    'Let me know if you need anything else!'
+  ].join('\n');
+  broker.finishAgent({ conversationId: 'test-worker' }, report);
+  expect(instantWorkerOutcome(job, ref).status).toBe('done');
+});
+
+it('accepts reports where structured fields appear in a different order', async () => {
+  const ref = await dispatch();
+  expect(broker.bindConversation(ref.workerId, 'test-worker', ref.runId)).toBe(true);
+  const report = [
+    'RESULT: INSTANT_DONE approved:check',
+    'VALIDATION: Quoted the heading line.',
+    'CHANGES: Read the README heading.',
+    'BLOCKERS: none'
+  ].join('\n');
+  broker.finishAgent({ conversationId: 'test-worker' }, report);
+  expect(instantWorkerOutcome(job, ref).status).toBe('done');
 });
 
 it('fails closed across authority startup, errors and shutdown during an authorization', async () => {
@@ -192,7 +221,7 @@ it('gives a fresh correction attempt read-only broker authority, even for a plai
   expect(instantWorkerOutcome(job, retry).status).toBe('running');
 });
 
-it.each(['INSTANT_BLOCKED', 'INSTANT_DONE'] as const)('retains the actual blocker or refuses an overlong %s browser report without inventing success', async marker => {
+it.each(['INSTANT_BLOCKED', 'INSTANT_DONE'] as const)('retains the actual blocker or fits an overlong %s browser report without inventing success', async marker => {
   const ref = await dispatch();
   expect(broker.bindConversation(ref.workerId, 'oversize-worker', ref.runId)).toBe(true);
   const report = [
@@ -206,8 +235,18 @@ it.each(['INSTANT_BLOCKED', 'INSTANT_DONE'] as const)('retains the actual blocke
   expect(await broker.persistCriticalSwarmNow()).toBe(true);
   staged!.commit();
   const result = instantWorkerOutcome(job, ref);
-  expect(result).toMatchObject({ status: 'blocked', result: expect.stringContaining(
-    marker === 'INSTANT_BLOCKED' ? 'Runtime check could not run.' : 'exceeded the handoff limit'
-  ) });
-  expect(result).not.toMatchObject({ result: expect.stringContaining('large source payload') });
+  if (marker === 'INSTANT_BLOCKED') {
+    // A blocked report keeps its actual blocker, not a generic message.
+    expect(result).toMatchObject({ status: 'blocked', result: expect.stringContaining('Runtime check could not run.') });
+    expect(result).not.toMatchObject({ result: expect.stringContaining('large source payload') });
+  } else {
+    // A done report keeps its DONE status: CHANGES is truncated with a pointer to the
+    // worker chat, but VALIDATION and BLOCKERS are preserved for the prime to evaluate.
+    expect(result).toMatchObject({ status: 'done' });
+    // The full 350x payload must not survive; a truncation marker must be present.
+    expect(result).not.toMatchObject({ result: expect.stringContaining('large source payload '.repeat(300)) });
+    expect(result).toMatchObject({ result: expect.stringContaining('truncated') });
+    // VALIDATION evidence is preserved for the prime.
+    expect(result).toMatchObject({ result: expect.stringContaining('static inspection') });
+  }
 });

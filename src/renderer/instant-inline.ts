@@ -1,6 +1,6 @@
 import type { AppApi } from '../preload/index.js';
 import type { InstantComposerReply, InstantControlRequest, InstantDraftView, InstantView } from '../main/instant-controller.js';
-import type { InstantNonPlan, InstantTask } from '../shared/instant-plan.js';
+import { parseInstantReport, type InstantNonPlan, type InstantTask } from '../shared/instant-plan.js';
 import type { InstantQueueTask } from '../shared/instant-queue.js';
 import type { SessionSummary } from '../shared/session.js';
 import { $, el } from './dom.js';
@@ -33,17 +33,17 @@ const manual = (task: InstantQueueTask, current?: InstantView | null) =>
 
 function workText(task: InstantQueueTask): string {
   const report = task.report || '';
-  const lines = report.split('\n');
-  if (task.dispatchId && lines[0] === 'RESULT: INSTANT_DONE ' + task.dispatchId && lines.length === 4 &&
-      lines[1]?.startsWith('CHANGES: ') && lines[2]?.startsWith('VALIDATION: ') && lines[3] === 'BLOCKERS: none') {
-    let answer = lines[1].slice(9);
+  if (!task.dispatchId) return report;
+  const parsed = parseInstantReport(report, task.dispatchId);
+  if (parsed.kind === 'done' && parsed.changes) {
+    let answer = parsed.changes;
     if (answer.startsWith('ANSWER_JSON ')) {
       try {
         const value: unknown = JSON.parse(answer.slice('ANSWER_JSON '.length));
         if (typeof value === 'string' && value.trim()) answer = value.trim();
       } catch { /* Leave a malformed answer as literal text. */ }
     }
-    return answer + '\n\n' + t('Checked: {0}', [lines[2].slice(12)]);
+    return answer + (parsed.evidence ? '\n\n' + t('Checked: {0}', [parsed.evidence]) : '');
   }
   return report;
 }
