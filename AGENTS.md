@@ -1797,7 +1797,9 @@ ambiguous send. The effective model, scope and worker cap stay binding. See [Ins
 After approval, every model check resolves the pinned model itself, independent of catalog order.
 While model discovery is pending, the queue records settled worker results but waits to review or
 admit more work; the discovery change notification wakes it. A claim is returned to pending only
-if the broker has not been called. An interrupted or uncertain send is never retried this way.
+if the broker has not been called. A reserved task review or final synthesis is returned to its
+waiting state only when discovery intervened before the Prime request was made. An interrupted or
+uncertain send is never retried this way.
 
 **Planner output tolerance (2026-12 audit).** Real Instant models produce messy JSON. The plan
 parser strips unknown keys from tasks and the envelope instead of rejecting the whole plan

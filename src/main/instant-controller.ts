@@ -315,14 +315,15 @@ export function createInstantController(deps: InstantControllerDeps) {
       const allowed = async () => !owner.cancel.signal.aborted && deps.canPump?.() !== false &&
         deps.maxWorkers() > 0 && deps.workerModel(pinned.model) === pinned.model && await scopeCurrent(pinned);
       void (async () => {
-        let deferUntilResume = false;
+        let deferReview = false;
         let verdict: InstantTaskVerdict | null = null;
         try {
           const formatCheck = deps.check ? await deps.check(jobFor(pinned, t), report) : null;
           const live = await allowed();
           const beforeSend = runs?.find(candidate => candidate.queue.runId === runId);
-          if (beforeSend?.queue.status === 'paused' || stopRequests.has(runId)) deferUntilResume = true;
-          if (!deferUntilResume && live && beforeSend?.queue.status === 'running' && !owner.cancel.signal.aborted) {
+          if (beforeSend?.queue.status === 'paused' || stopRequests.has(runId) ||
+              (!live && deps.modelPending?.())) deferReview = true;
+          if (!deferReview && live && beforeSend?.queue.status === 'running' && !owner.cancel.signal.aborted) {
             if (formatCheck === false) {
               verdict = { decision: 'correct', reason: 'The result failed the required format check. Supply valid evidence without repeating actions.' };
             } else {
@@ -341,9 +342,9 @@ export function createInstantController(deps: InstantControllerDeps) {
             const current = latest?.queue.tasks.find(task => task.dispatchId === dispatchId);
             if (!latest || !current || current.status !== 'review' || current.reviewState !== 'submitted' ||
                 current.report !== report || latest.queue.status === 'cancelled') return;
-            if (deferUntilResume && !owner.cancel.signal.aborted) {
+            if (deferReview && !owner.cancel.signal.aborted) {
               // No model call was made; unlike an interrupted submitted request this can
-              // safely be reviewed on the next explicit resume.
+              // safely be reviewed after the pause or discovery has ended.
               await replace({ ...latest, queue: { ...latest.queue, tasks: latest.queue.tasks.map(task =>
                 task.dispatchId === dispatchId ? { ...task, reviewState: undefined } : task) } });
               return;
@@ -401,8 +402,11 @@ export function createInstantController(deps: InstantControllerDeps) {
       !stopRequests.has(runId) && deps.maxWorkers() > 0 && deps.workerModel(run.model) === run.model && await scopeCurrent(run);
     void (async () => {
       let summary: string | null = null;
+      let deferReview = false;
       try {
-        if (await current() && !owner.cancel.signal.aborted) {
+        const live = await current();
+        if (!live && deps.modelPending?.() && !stopRequests.has(runId) && !owner.cancel.signal.aborted) deferReview = true;
+        if (live && !owner.cancel.signal.aborted) {
           const result = (await deps.reviewPrime!(inputs, run.model, owner.cancel.signal, run.profileId)).trim();
           if (result && result.length <= 2500 && await current() && !owner.cancel.signal.aborted) summary = result;
         }
@@ -411,8 +415,9 @@ export function createInstantController(deps: InstantControllerDeps) {
         await serial(async () => {
           const latest = (await load()).find(candidate => candidate.queue.runId === runId);
           if (!latest || latest.queue.status !== 'completed' || latest.primeReview?.state !== 'submitted') return;
-          await replace({ ...latest, primeReview: summary && await current()
-            ? { state: 'complete', summary } : { state: 'unavailable' } });
+          await replace({ ...latest, primeReview: deferReview && !owner.cancel.signal.aborted
+            ? { state: 'queued' } : summary && await current()
+              ? { state: 'complete', summary } : { state: 'unavailable' } });
         });
       } catch { /* A failed receipt is never an instruction to resend the review. */ }
       finally {

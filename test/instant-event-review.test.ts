@@ -101,6 +101,43 @@ it('waits for discovery before final synthesis instead of making it unavailable'
   expect((await x.c.status('s'))?.primeReviewState).toBe('complete');
 });
 
+it('defers reserved final synthesis when discovery starts before the request is sent', async () => {
+  const x = fixture([task('A')]);
+  x.reviewTask.mockResolvedValue({decision:'accept', reason});
+  await x.start();
+  x.onSave(data => {
+    const saved = data as { runs: Array<{ primeReview?: {state:string} }> };
+    if (saved.runs[0]?.primeReview?.state === 'submitted') x.setModelPending(true);
+  });
+  x.finish(x.jobs[0]!);
+  await x.drain();
+  expect(x.reviewPrime).not.toHaveBeenCalled();
+  expect((await x.c.status('s'))?.primeReviewState).toBe('queued');
+  x.onSave(() => {});
+  x.setModelPending(false);
+  await x.drain();
+  expect(x.reviewPrime).toHaveBeenCalledOnce();
+  expect((await x.c.status('s'))?.primeReviewState).toBe('complete');
+});
+
+it('does not repeat final synthesis already sent when discovery begins', async () => {
+  const x = fixture([task('A')]);
+  let answer!: (value:string)=>void;
+  x.reviewTask.mockResolvedValue({decision:'accept', reason});
+  x.reviewPrime.mockImplementationOnce(() => new Promise(resolve => { answer = resolve; }));
+  await x.start();
+  x.finish(x.jobs[0]!);
+  await x.drain();
+  expect(x.reviewPrime).toHaveBeenCalledOnce();
+  x.setModelPending(true);
+  answer('Combined answer.');
+  await x.drain();
+  x.setModelPending(false);
+  await x.drain();
+  expect(x.reviewPrime).toHaveBeenCalledOnce();
+  expect((await x.c.status('s'))?.primeReviewState).toBe('unavailable');
+});
+
 it('keeps the approved model when catalog order changes and never substitutes another model', async () => {
   const x = fixture([task('A'), task('B',['A'])]);
   x.reviewTask.mockResolvedValue({decision:'accept', reason});
@@ -218,6 +255,42 @@ it('does not send a new Prime turn after pause wins the format-check race', asyn
   expect(x.reviewTask).not.toHaveBeenCalled(); expect((await x.c.status('s'))?.tasks[0]?.status).toBe('review');
   await x.c.control({runId:run.runId,action:'resume'}); await x.drain();
   expect(x.reviewTask).toHaveBeenCalledOnce(); expect((await x.c.status('s'))?.status).toBe('completed');
+});
+
+it('defers a reserved review if discovery starts before the Prime request is sent', async () => {
+  const x = fixture([task('A'), task('B',['A'])]);
+  let checked!: (value:boolean|null)=>void;
+  x.format.mockImplementationOnce(() => new Promise(resolve => { checked = resolve; }));
+  x.reviewTask.mockResolvedValue({decision:'accept', reason});
+  await x.start();
+  x.finish(x.jobs[0]!);
+  await x.c.tick(); await flush();
+  x.setModelPending(true);
+  checked(null); await x.drain();
+  expect(x.reviewTask).not.toHaveBeenCalled();
+  expect((await x.c.status('s'))?.tasks[0]).toMatchObject({status:'review', reviewState:undefined});
+  expect(x.jobs).toHaveLength(1);
+  x.setModelPending(false);
+  await x.drain();
+  expect(x.reviewTask).toHaveBeenCalledOnce();
+  expect(x.jobs.map(job => job.task.id)).toEqual(['A','B']);
+});
+
+it('does not repeat a Prime review already sent when discovery begins', async () => {
+  const x = fixture([task('A')]);
+  let decide!: (value:InstantTaskVerdict)=>void;
+  x.reviewTask.mockImplementationOnce(() => new Promise(resolve => { decide = resolve; }));
+  await x.start();
+  x.finish(x.jobs[0]!);
+  await x.drain();
+  expect(x.reviewTask).toHaveBeenCalledOnce();
+  x.setModelPending(true);
+  decide({decision:'accept', reason});
+  await x.drain();
+  x.setModelPending(false);
+  await x.drain();
+  expect(x.reviewTask).toHaveBeenCalledOnce();
+  expect((await x.c.status('s'))?.tasks[0]?.status).toBe('blocked');
 });
 
 it('retains a settled report on helper failure without approving it or releasing a dependent', async () => {
