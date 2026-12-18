@@ -35,7 +35,7 @@ function workText(task: InstantQueueTask): string {
   const report = task.report || '';
   if (!task.dispatchId) return report;
   const parsed = parseInstantReport(report, task.dispatchId);
-  if (parsed.kind === 'done' && parsed.changes) {
+  if ((parsed.kind === 'done' || parsed.kind === 'review') && parsed.changes) {
     let answer = parsed.changes;
     if (answer.startsWith('ANSWER_JSON ')) {
       try {
@@ -43,7 +43,8 @@ function workText(task: InstantQueueTask): string {
         if (typeof value === 'string' && value.trim()) answer = value.trim();
       } catch { /* Leave a malformed answer as literal text. */ }
     }
-    return answer + (parsed.evidence ? '\n\n' + t('Checked: {0}', [parsed.evidence]) : '');
+    return answer + (parsed.evidence ? '\n\n' + t('Checked: {0}', [parsed.evidence]) : '') +
+      (parsed.kind === 'review' && parsed.blocker ? '\n\n' + t('Reported caveat: {0}', [parsed.blocker]) : '');
   }
   return report;
 }
@@ -324,18 +325,17 @@ export function initInstantInline(api: InstantApi, limit: () => number | string,
         const text = blocked.map(task => task.task + ': ' + (task.note || t('Blocked'))).join('\n');
         message(item.runId + ':blocked', t('Instant Prime · Blocked'), text, ended);
       }
+      // Accepted results belong to the originating chat throughout the run and after synthesis.
+      // New queues retain the actual acceptance time; older saved queues use their last update.
+      const accepted = item.tasks.filter(task => task.status === 'passed' && task.report);
+      accepted.forEach(task => message(item.runId + ':answer:' + task.id, t('Accepted worker answer'),
+        workText(task), task.acceptedAt ?? ended, true));
       if (item.primeSummary) {
         message(item.runId + ':result', t('Instant Prime · Answer'), item.primeSummary, ended, true);
-      } else if (item.status === 'cancelled' || blocked.length || item.status === 'completed') {
-        // Do not hide approved results while the separate synthesis helper is waiting on the browser.
-        // This is the deterministic, clearly labeled fallback, not a purported Prime summary.
-        const accepted = item.tasks.filter(task => task.status === 'passed' && task.report);
-        accepted.forEach(task => message(item.runId + ':answer:' + task.id, t('Accepted worker answer'),
-          workText(task), ended, true));
-        if (item.status === 'cancelled' || (!primePending(item) && !accepted.length && !blocked.length)) {
-          message(item.runId + ':result', t('Instant Prime · Status'), item.status === 'cancelled'
-            ? t('Cancelled') : t('The Instant prime summary is unavailable.'), ended);
-        }
+      } else if ((item.status === 'cancelled' || item.status === 'completed' || blocked.length) &&
+          (item.status === 'cancelled' || (!primePending(item) && !accepted.length && !blocked.length))) {
+        message(item.runId + ':result', t('Instant Prime · Status'), item.status === 'cancelled'
+          ? t('Cancelled') : t('The Instant prime summary is unavailable.'), ended);
       }
     }
     for (const key of archived.keys()) if (!keep.has(key)) archived.delete(key);

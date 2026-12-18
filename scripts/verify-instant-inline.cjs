@@ -50,14 +50,14 @@ app.whenReady().then(async () => {
     document.getElementById('chatSend').click();
   }`);
   await until('Original draft and inline schedule or plan were not visible', `window.instantFixtureDraft?.sessionId===null&&window.instantFixtureDraft?.concurrency===2&&document.getElementById('instantNextText').textContent==='Check the layout.'&&document.getElementById('instantPlanDetails').open&&!document.getElementById('instantSetupNote').hidden`);
-  await until('The dock did not finish its normal size transition', `(()=>{const dock=document.getElementById('composerDock');return +getComputedStyle(dock).opacity===1&&dock.getAnimations().length===0})()`);
+  assert.equal(await js(`document.getElementById('instantPanel').closest('#timelineContent')?.id`), 'timelineContent', 'The plan belongs to the chat timeline');
   await js(`document.getElementById('instantStart').scrollIntoView({block:'nearest'});`);
   assert.equal(await js(`getComputedStyle(document.getElementById('timelineEmpty')).visibility`), 'hidden', 'The New Chat welcome does not paint over the plan');
-  await until('Approve is not visible above the input', `(()=>{const a=document.getElementById('instantStart').getBoundingClientRect(),dock=document.getElementById('composerDock').getBoundingClientRect();return a.height>0&&a.top>=dock.top&&a.bottom<=dock.bottom+1})()`);
-  const layout = await js(`(()=>{const a=document.getElementById('instantPanel').getBoundingClientRect(),b=document.getElementById('chatInput').getBoundingClientRect();const p=document.getElementById('instantPanel'),d=document.getElementById('composerDock');return {plan:a.toJSON(),draft:b.toJSON(),width:innerWidth,panelHidden:p.hidden,dockHidden:d.hidden,opacity:getComputedStyle(d).opacity,dock:d.getBoundingClientRect().toJSON(),motion:d.getAnimations().map(a=>a.playState),status:document.getElementById('instantStatus').textContent}})()`);
+  await until('Start is not visible in the chat above the input', `(()=>{const a=document.getElementById('instantStart').getBoundingClientRect(),body=document.getElementById('chatBody').getBoundingClientRect();return a.height>0&&a.top>=body.top&&a.bottom<=body.bottom+1})()`);
+  const layout = await js(`(()=>{const a=document.getElementById('instantPanel').getBoundingClientRect(),b=document.getElementById('chatInput').getBoundingClientRect(),body=document.getElementById('chatBody').getBoundingClientRect();return {plan:a.toJSON(),draft:b.toJSON(),body:body.toJSON(),width:innerWidth,status:document.getElementById('instantStatus').textContent}})()`);
   fs.mkdirSync(output, { recursive: true });
   fs.writeFileSync(path.join(output, 'review-640.png'), (await win.webContents.capturePage()).toPNG());
-  assert.ok(layout.dock.bottom <= layout.draft.top + 1 && layout.plan.left >= 0 && layout.plan.right <= layout.width + 1 && layout.draft.height > 0,
+  assert.ok(layout.body.bottom <= layout.draft.top + 1 && layout.plan.left >= 0 && layout.plan.right <= layout.width + 1 && layout.draft.height > 0,
     'Inline plan and original draft fit together at 640 pixels: ' + JSON.stringify(layout));
   assert.deepEqual(errors.filter(message => !message.startsWith('ResizeObserver loop')), []);
   console.log('Verified the actual composer, current New Chat, inline plan and schedule, and narrow layout.');

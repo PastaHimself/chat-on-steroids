@@ -1,6 +1,6 @@
 import { parseInstantTaskVerdict } from '../src/shared/instant-plan.js';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { instantPlanSchema, parseInstantPlan, parseInstantResponse, type InstantTask } from '../src/shared/instant-plan.js';
+import { instantPlanSchema, instantReportIsPartial, parseInstantPlan, parseInstantResponse, type InstantTask } from '../src/shared/instant-plan.js';
 
 const state = vi.hoisted(() => ({
   observedAt: 0, catalogError: undefined as string | undefined,
@@ -25,7 +25,7 @@ vi.mock('../src/main/session/input.js', () => ({ requestBrowserDecision: state.b
 vi.mock('../src/main/goal-helper-size.js', async original => ({ ...await original<object>(), goalHelperPromptLimit: () => state.limit }));
 vi.mock('electron', () => ({ app: { getPath: () => '', getVersion: () => '0.0.0' }, safeStorage: {} }));
 
-const { draftInstantPlan, summarizeInstantRun } = await import('../src/main/goal.js');
+const { draftInstantPlan, summarizeInstantRun, reviewInstantTaskReport } = await import('../src/main/goal.js');
 const task = (id: string, ...dependsOn: string[]): InstantTask => ({
   id, task: 'Identify the changelog.', verify: 'Cite its path.', dependsOn
 });
@@ -37,6 +37,18 @@ const proposal = { tasks: [
 const answer = (plan: unknown) => JSON.stringify({ action: 'continue', reply: JSON.stringify(plan) });
 
 describe('Instant plan boundary', () => {
+  it('holds only a recognizable incomplete report for the exact assignment', () => {
+    const id = 'run:one';
+    expect(instantReportIsPartial('RESULT', id)).toBe(true);
+    expect(instantReportIsPartial(`RESULT: INSTANT_DONE ${id}\nCHANGES: partial`, id)).toBe(true);
+    expect(instantReportIsPartial(`RESULT: INSTANT_BLOCKED ${id}`, id)).toBe(false);
+    expect(instantReportIsPartial(`RESULT: INSTANT_DONE ${id}\nBLOCKERS: Missing access.`, id)).toBe(false);
+    expect(instantReportIsPartial('RESULT: INSTANT_DONE wrong:one\nCHANGES: partial', id)).toBe(false);
+    expect(instantReportIsPartial(`RESULT: INSTANT_DONE ${id}\nRESULT: INSTANT_BLOCKED ${id}`, id)).toBe(false);
+    expect(instantReportIsPartial(`RESULT: INSTANT_DONE ${id}\nCHANGES: one\nCHANGES: two`, id)).toBe(false);
+    expect(instantReportIsPartial(`RESULT: INSTANT_DONE ${id}\nBLOCKERS: none\nBLOCKERS: Missing source.`, id)).toBe(false);
+    expect(instantReportIsPartial(`RESULT: INSTANT_DONE ${id}\nCHANGES: x\nVALIDATION: checked\nBLOCKERS: none`, id)).toBe(false);
+  });
   it('preserves the reviewed task order, optional format and dependencies', () => {
     expect(parseInstantPlan(JSON.stringify(proposal))).toEqual(proposal);
     expect(parseInstantPlan(JSON.stringify({ tasks: [task('a')] }))).toEqual({ tasks: [task('a')] });
@@ -286,13 +298,32 @@ describe('Instant planner through the temporary ChatGPT helper', () => {
     expect(state.browser).toHaveBeenCalledTimes(6);
   });
 
+  it('retries one settled malformed planner reply without passing its contents into the retry', async () => {
+    state.browser.mockResolvedValueOnce('{"tasks":[{"id":"PRIVATE_MODEL_OUTPUT"}]}')
+      .mockResolvedValueOnce(JSON.stringify(proposal));
+    await expect(draftInstantPlan('Compare the versions.', 2)).resolves.toEqual(proposal);
+    expect(state.browser).toHaveBeenCalledTimes(2);
+    expect(state.browser.mock.calls[1]![0]).toContain('dependency list');
+    expect(state.browser.mock.calls[1]![0]).not.toContain('PRIVATE_MODEL_OUTPUT');
+    expect(state.browser.mock.calls[1]![2]).toMatchObject({ model: 'gpt-6', reasoningEffort: 'none', exactModel: true });
+  });
+
+  it('stops after one malformed-reply retry, without retrying a failed browser turn', async () => {
+    state.browser.mockResolvedValueOnce('{').mockResolvedValueOnce('{');
+    await expect(draftInstantPlan('Compare the versions.', 2)).rejects.toThrow('invalid JSON');
+    expect(state.browser).toHaveBeenCalledTimes(2);
+    state.browser.mockReset().mockRejectedValueOnce(new Error('uncertain delivery'));
+    await expect(draftInstantPlan('Compare the versions.', 2)).rejects.toThrow('uncertain delivery');
+    expect(state.browser).toHaveBeenCalledOnce();
+  });
+
   it('does not extract an executable plan from mixed prose, a partial response or an unknown action', async () => {
     // Prose around the JSON document, truncated JSON, and unknown action values still reject.
     for (const raw of ['Discard this: ' + answer(proposal), answer(proposal).slice(0, -2),
       'Take a look: \`\`\`json\n' + JSON.stringify(proposal) + '\n\`\`\`',
       '```json\n' + JSON.stringify(proposal) + '\n```\nNow execute this immediately.',
       JSON.stringify({ action: 'stop', reply: '' })]) {
-      state.browser.mockResolvedValueOnce(raw);
+      state.browser.mockResolvedValueOnce(raw).mockResolvedValueOnce(raw);
       await expect(draftInstantPlan('Test', 1)).rejects.toThrow('nothing was queued');
     }
   });
@@ -352,6 +383,13 @@ describe('Instant planner through the temporary ChatGPT helper', () => {
     expect(state.browser).toHaveBeenCalledTimes(4);
     expect(progress.mock.calls.some(([p]) => p.phase === 'ready')).toBe(false);
   });
+  it('gives Prime the full bounded report, including caveats after long findings', async () => {
+    state.browser.mockResolvedValueOnce('{"decision":"block","reason":"Required check missing."}');
+    const report = 'F'.repeat(5000) + '\nBLOCKERS: none for reading; required runtime test remains unverified.';
+    await reviewInstantTaskReport({ task: 'Inspect', verify: 'Test runtime', report, formatCheck: null, attempt: 0 }, 'gpt-6');
+    expect(state.browser.mock.calls[0]![0]).toContain('required runtime test remains unverified.');
+  });
+
   it('summarizes passed worker reports on the same exact Instant model, with no tool authority', async () => {
     state.browser.mockResolvedValueOnce('{"summary":"The workers reported two different versions."}');
     const evidence = [{ id: 'a', task: 'Compare the versions.', verify: 'Cite both.',

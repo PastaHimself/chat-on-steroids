@@ -20,7 +20,8 @@ starts while you are drafting or reviewing.
 - A dependent task waits until prerequisites pass. Some checks require your
   approval. Automatic JSON checks validate the format, not the facts. The
   prime can summarize finished results; its summary does not verify actions
-  or approve new work.
+  or approve new work. Accepted worker answers remain in the originating chat
+  as work progresses and after the prime summary, including reported caveats.
 
 ## Planner and report tolerance
 
@@ -34,12 +35,20 @@ without weakening security:
   still refused.
 - **Decomposition**: build requests that produce a single large task are
   retried up to 3 times with specific structural feedback before being refused.
+- **Malformed replies**: one fully received reply with invalid JSON or task
+  fields can be requested again. An uncertain browser send is not repeated,
+  and every new reply must pass the same plan and dependency checks.
 - **Worker reports**: the `RESULT:` marker is found anywhere in the report,
   not just the first line. Leading/trailing prose and reordered
-  `CHANGES:`/`VALIDATION:`/`BLOCKERS:` fields are tolerated. Reports up to
-  8,000 characters are stored; longer DONE reports are truncated with a
-  pointer to the worker chat while keeping their evidence lines. Long BLOCKED
-  reports keep their actual blocker reason.
+  `CHANGES:`/`VALIDATION:`/`BLOCKERS:` fields are tolerated. A completion
+  requires one result marker and one of each evidence field. An incomplete or
+  conflicting report is blocked, and a stated blocker remains visible. Valid
+  long DONE reports can have their answer shortened with a pointer to the
+  worker chat, but their validation is kept intact. If the validation cannot
+  fit, the task is blocked for inspection. A qualified “none” followed by a
+  caveat goes to the prime or manual review; a JSON-only structural check
+  cannot approve that caveat. A recognizable incomplete native final can be
+  completed by a later revision, while ordinary idle cleanup still applies.
 
 ## Settings
 
@@ -49,7 +58,8 @@ without weakening security:
 - Enable **Sub-agents** under **Workspace → Permissions** and use the matching
   desktop build and browser extension. Refresh the model list if it cannot
   confirm Instant. The prime does not borrow the separate Goal & Loop helper
-  setting or fall back to a reasoning model.
+  setting or fall back to a reasoning model. A running plan waits while a model
+  refresh is in progress, then checks its original model again before continuing.
 - Instant does not run in worker or helper chats, in app-wide read-only mode,
   or with isolated worker worktrees.
 

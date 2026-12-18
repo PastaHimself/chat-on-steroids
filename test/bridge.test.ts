@@ -9925,6 +9925,107 @@ describe('delivering a bootstrap', () => {
     expect(worker.result).toContain('one journal flush after its turn_end');
   });
 
+  it('waits for a revised Instant report when a native final first contains only its RESULT prefix', async () => {
+    await pair();
+    const prime = randomUUID(), workerChat = randomUUID();
+    const { id: sessionId } = await createSession({ conversationId: prime });
+    const { runId } = spawn({ caller: { conversationId: prime }, workers: [{
+      task: 'Review the fixture', model: 'gpt-6', reasoning_effort: 'none',
+      instant: { mode: 'manual', assignmentId: 'approved:review', sessionId, projectId: null }
+    }] });
+    expect(bindConversation('worker-1', workerChat, runId)).toBe(true);
+    const now = Date.now(), turnId = 'instant-partial-turn', messageId = 'instant-partial-final';
+    const post = (events: unknown[]) => request('POST', '/events', { body: { conversationId: workerChat, events } });
+    expect((await post([
+      { kind:'turn_start', time:now, turnId },
+      { kind:'assistant_message', time:now + 1, turnId, messageId, text:'RESULT', final:true },
+      { kind:'turn_end', time:now + 2, turnId, outcome:'completed' }
+    ])).status).toBe(200);
+    const worker = () => swarmStateForCaller({ conversationId: prime }).agents.find(row => row.id === 'worker-1')!;
+    expect(worker().state).toBe('active');
+    const text = 'RESULT: INSTANT_DONE approved:review\nCHANGES: Inspected the fixture.\nVALIDATION: Confirmed it.\nBLOCKERS: none';
+    expect((await post([{ kind:'assistant_message', time:now + 3, turnId, messageId, text, final:true }])).status).toBe(200);
+    expect(worker()).toMatchObject({ state:'sleeping', result:text });
+    expect((await post([{ kind:'assistant_message', time:now + 3, turnId, messageId, text, final:true }])).status).toBe(200);
+    expect(worker()).toMatchObject({ state:'sleeping', result:text });
+  });
+
+  it('lets existing idle cleanup release an Instant report prefix that never receives a revision', async () => {
+    await pair();
+    const prime = randomUUID(), workerChat = randomUUID();
+    const { id: sessionId } = await createSession({ conversationId: prime });
+    const { runId } = spawn({ caller: { conversationId: prime }, workers: [{
+      task: 'Review the fixture', model: 'gpt-6', reasoning_effort: 'none',
+      instant: { mode: 'manual', assignmentId: 'approved:review', sessionId, projectId: null }
+    }] });
+    expect(bindConversation('worker-1', workerChat, runId)).toBe(true);
+    const now = Date.now(), turnId = 'instant-never-revised';
+    expect((await request('POST', '/events', { body: { conversationId:workerChat, events:[
+      { kind:'turn_start', time:now, turnId },
+      { kind:'assistant_message', time:now + 1, turnId, messageId:'instant-unfinished', text:'RESULT', final:true },
+      { kind:'turn_end', time:now + 2, turnId, outcome:'completed' }
+    ] } })).status).toBe(200);
+    const worker = () => swarmStateForCaller({ conversationId: prime }).agents.find(row => row.id === 'worker-1')!;
+    expect(worker().state).toBe('active');
+    await sweepStaleSwarm(now + STALE_SWARM_MS + 10_000);
+    expect(worker().state).not.toBe('active');
+    expect(worker().result).not.toContain('INSTANT_DONE');
+  });
+
+  it('does not revive a cancelled Instant worker when its partial report later grows', async () => {
+    await pair();
+    const prime = randomUUID(), workerChat = randomUUID();
+    const { id: sessionId } = await createSession({ conversationId: prime });
+    const { runId } = spawn({ caller: { conversationId: prime }, workers: [{
+      task: 'Review the fixture', model: 'gpt-6', reasoning_effort: 'none',
+      instant: { mode: 'manual', assignmentId: 'approved:review', sessionId, projectId: null }
+    }] });
+    expect(bindConversation('worker-1', workerChat, runId)).toBe(true);
+    const now = Date.now(), turnId = 'instant-cancelled-partial', messageId = 'cancelled-instant-final';
+    const post = (events: unknown[]) => request('POST', '/events', { body: { conversationId:workerChat, events } });
+    expect((await post([
+      { kind:'turn_start', time:now, turnId },
+      { kind:'assistant_message', time:now + 1, turnId, messageId, text:'RESULT', final:true },
+      { kind:'turn_end', time:now + 2, turnId, outcome:'completed' }
+    ])).status).toBe(200);
+    const { clearAgent } = await import('../src/main/agents.js');
+    expect(clearAgent('worker-1', runId).cleared).toBe('worker');
+    const worker = () => swarmStateForCaller({ conversationId:prime }).agents.find(row => row.id === 'worker-1')!;
+    const stopped = worker();
+    expect(stopped.state).toBe('failed');
+    const text = 'RESULT: INSTANT_DONE approved:review\nCHANGES: Inspected.\nVALIDATION: Confirmed.\nBLOCKERS: none';
+    expect((await post([{ kind:'assistant_message', time:now + 3, turnId, messageId, text, final:true }])).status).toBe(200);
+    expect(worker()).toMatchObject({ state:'failed', result:stopped.result });
+  });
+
+  it('accepts a later exact Instant report revision after the active worker is restored', async () => {
+    await pair();
+    const prime = randomUUID(), workerChat = randomUUID();
+    const { id: sessionId } = await createSession({ conversationId: prime });
+    const { runId } = spawn({ caller: { conversationId: prime }, workers: [{
+      task: 'Review the fixture', model: 'gpt-6', reasoning_effort: 'none',
+      instant: { mode: 'manual', assignmentId: 'approved:review', sessionId, projectId: null }
+    }] });
+    expect(bindConversation('worker-1', workerChat, runId)).toBe(true);
+    const now = Date.now(), turnId = 'instant-restart-partial', messageId = 'restart-instant-final';
+    const post = (events: unknown[]) => request('POST', '/events', { body: { conversationId:workerChat, events } });
+    expect((await post([
+      { kind:'turn_start', time:now, turnId },
+      { kind:'assistant_message', time:now + 1, turnId, messageId, text:'RESULT', final:true },
+      { kind:'turn_end', time:now + 2, turnId, outcome:'completed' }
+    ])).status).toBe(200);
+    expect(await persistCriticalSwarmNow()).toBe(true);
+    await flushDurable();
+    const saved = await readDurable<SwarmSnapshot>('swarm');
+    resetSwarm();
+    restoreSwarm(saved);
+    const worker = () => swarmStateForCaller({ conversationId:prime }).agents.find(row => row.id === 'worker-1')!;
+    expect(worker().state).toBe('active');
+    const text = 'RESULT: INSTANT_DONE approved:review\nCHANGES: Inspected.\nVALIDATION: Confirmed.\nBLOCKERS: none';
+    expect((await post([{ kind:'assistant_message', time:now + 3, turnId, messageId, text, final:true }])).status).toBe(200);
+    expect(worker()).toMatchObject({ state:'sleeping', result:text });
+  });
+
   it('keeps a revived worker active when an older final answer receives a new canonical revision', async () => {
     await pair();
     spawn({ workers: [{ task: 'initial docs task' }], caller: { conversationId: PRIME_CHAT } });

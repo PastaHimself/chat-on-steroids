@@ -338,7 +338,7 @@ it.each(['blocked', 'completed'] as const)('shows accepted work in the chat if a
   if (status === 'blocked') expect(rows).toContain('Missing permission');
 });
 
-it('does not hide an accepted worker answer during separate Prime synthesis', async () => {
+it('keeps accepted worker answers visible during and after Prime synthesis', async () => {
   const pending: InstantView = { ...view, status: 'completed', primeReviewState: 'submitted', tasks: [
     { ...task, status: 'passed', dispatchId: 'run:t1', report: 'RESULT: INSTANT_DONE run:t1\nCHANGES: Interim visible answer\nVALIDATION: confirmed locally\nBLOCKERS: none' }
   ] };
@@ -351,7 +351,25 @@ it('does not hide an accepted worker answer during separate Prime synthesis', as
   changed(scope.sessionId); await settle();
   const rows = inline.records(scope.sessionId).map(item=>item.row.textContent).join(' ');
   expect(rows).toContain('The final Prime answer.');
-  expect(rows).not.toContain('Interim visible answer');
+  expect(rows).toContain('Interim visible answer');
+});
+
+it('shows accepted work and its caveat in the originating chat while other tasks run', async () => {
+  const running: InstantView = { ...view, status: 'running', createdAt: 10, updatedAt: 30, tasks: [
+    { ...task, status: 'passed', acceptedAt: 20, dispatchId: 'run:t1',
+      report: 'RESULT: INSTANT_DONE run:t1\nCHANGES: Finding\nVALIDATION: inspected\nBLOCKERS: none for inspection; runtime remains untested.' },
+    { ...task, id: 't2', status: 'running', dispatchId: 'run:t2' }
+  ] };
+  const { inline, api, changed } = await setup({ existing: running });
+  const answer = inline.records(scope.sessionId).find(item => item.row.textContent?.includes('Accepted worker answer'))!;
+  expect(answer.at).toBe(20);
+  expect(answer.row.textContent).toContain('runtime remains untested');
+  expect(inline.records('different-chat')).toHaveLength(0);
+  const updated = { ...running, updatedAt: 90 };
+  api.instantStatus.mockResolvedValueOnce(await ok(updated));
+  api.instantHistory.mockResolvedValueOnce(await ok([updated]));
+  changed(scope.sessionId); await settle();
+  expect(inline.records(scope.sessionId).find(item => item.row.textContent?.includes('Accepted worker answer'))?.at).toBe(20);
 });
 
 it.each(['prime', 'worker'] as const)('formats a %s answer with spacing and a safe comparison table', async source => {

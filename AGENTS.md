@@ -1794,6 +1794,12 @@ In New Chat, an approved plan reserves its existing outbox UUID for one exact In
 message. A matching native first-message receipt, recorded session, project and profile must
 agree before the queue can start. No chosen or ambient alternate chat and no replay after an
 ambiguous send. The effective model, scope and worker cap stay binding. See [Instant Mode](docs/instant-mode.md).
+After approval, every model check resolves the pinned model itself, independent of catalog order.
+While model discovery is pending, the queue records settled worker results but waits to review or
+admit more work; the discovery change notification wakes it. A claim is returned to pending only
+if the broker has not been called. A reserved task review or final synthesis is returned to its
+waiting state only when discovery intervened before the Prime request was made. An interrupted or
+uncertain send is never retried this way.
 
 **Planner output tolerance (2026-12 audit).** Real Instant models produce messy JSON. The plan
 parser strips unknown keys from tasks and the envelope instead of rejecting the whole plan
@@ -1803,16 +1809,33 @@ omitted (writable), ambiguous values fail closed to `true` (read-only). Tasks ar
 sorted so dependencies always precede dependents; out-of-order arrays are accepted, cycles and
 missing references are still rejected. Up to 8 dependencies per task (was 3). Build requests that
 produce shallow plans get up to 3 retry attempts with specific quality feedback
-(`instantPlanQualityIssue`) before the plan is refused.
+(`instantPlanQualityIssue`) before the plan is refused. One fully received malformed JSON or task
+shape gets a separate, bounded reformat request without quoting the rejected reply; an uncertain
+send, invalid dependency graph or another malformed reply is refused rather than replayed.
 
 **Worker report tolerance (2026-12 audit).** `parseInstantReport` (shared, used by both the
 main-process outcome check and the renderer projection) finds the `RESULT:` marker anywhere in
 the report, not just line 0, and extracts `CHANGES:`/`VALIDATION:`/`BLOCKERS:` from the lines
 that follow. Leading/trailing prose and reordered fields are tolerated. The assignment id must
-still match exactly. Queue evidence limit is 8,000 chars (was 4,000); notes are 2,000.
-`fitInstantTerminalReport` keeps a long `INSTANT_DONE` report's DONE status — CHANGES is
-truncated with a pointer to the worker chat while VALIDATION and BLOCKERS are preserved —
-instead of converting it to BLOCKED. Long `INSTANT_BLOCKED` reports keep their actual blocker.
+still match exactly; multiple result markers, missing fields or duplicate evidence fields do not
+constitute a valid completion. Queue evidence limit is 8,000 chars (was 4,000); notes are 2,000.
+`fitInstantTerminalReport` first validates the complete report. A valid long `INSTANT_DONE` report
+keeps its DONE status with truncated CHANGES and its complete validation; a formatted JSON answer
+stays parseable. An incomplete or conflicting report, or validation that cannot fit intact, is
+blocked rather than filled with invented or incomplete evidence. Actual blockers survive fitting
+and are shown even when a worker incorrectly labels its blocked result DONE. A qualified
+“none” with a caveat reaches Prime or manual review in full, but cannot pass a structural-only
+JSON check. The bounded Prime review receives the complete 8,000-character queue report.
+The bridge does not retire an Instant worker on a native final that is only a prefix of that
+assignment's report or is missing required fields: a later final revision can finish the same
+worker. The normal durable-idle cleanup releases a prefix that never grows. Wrong-assignment,
+contradictory and explicit blocked reports are not held as partial; they fail closed immediately.
+Correction admission checks the same parsed, assignment-bound report as worker completion;
+for JSON tasks it matches the parsed CHANGES value, and otherwise the complete redacted report.
+The exact prior worker allocation and ownership must still match before a correction is sent.
+Accepted worker answers remain in the originating transcript during the run and after synthesis;
+the queue records their acceptance time so later updates do not move their timeline position.
+Older queues without that optional timestamp use their last recorded update time.
 
 **Intent:** the user can send, correct, schedule and inspect work without losing authored text
 or duplicating a message after an ambiguous browser outcome. One outbox owns all delivery.

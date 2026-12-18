@@ -268,6 +268,51 @@ it('fans out only after approval, then sends one follow-up when both exact worke
   expect(broker.pendingWorkerRevivals()).toEqual([]);
 });
 
+it('runs a six-task dependency graph through broker events, correction, and final synthesis', async () => {
+  const { run, requestInstantPump, startInstantRuntime, broker, draft, join, finish } = await setup();
+  const planTasks = [
+    { id:'a', task:'Read source A.', verify:'Cite A.', dependsOn:[], readOnly:true },
+    { id:'b', task:'Read source B.', verify:'Cite B.', dependsOn:[], readOnly:true },
+    { id:'c', task:'Summarize A.', verify:'Cite A.', dependsOn:['a'], readOnly:true },
+    { id:'d', task:'Summarize B.', verify:'Cite B.', dependsOn:['b'], readOnly:true },
+    { id:'e', task:'Compare both summaries.', verify:'Cite both.', dependsOn:['c','d'], readOnly:true },
+    { id:'f', task:'Check the comparison.', verify:'Explain the check.', dependsOn:['e'], readOnly:true }
+  ];
+  ask.mockImplementation(async (prompt: string) => {
+    if (prompt.startsWith('You are the Instant Prime. Review this one worker report')) {
+      return JSON.stringify(prompt.includes('needs details')
+        ? {decision:'correct', reason:'Add the missing citation.'}
+        : {decision:'accept', reason:'The report addresses the check.'});
+    }
+    if (prompt.startsWith('You are the Instant prime reviewing the finished task plan')) return JSON.stringify({summary:'Comparison checked.'});
+    return JSON.stringify({tasks:planTasks});
+  });
+  startInstantRuntime();
+  const {plan, sessionId} = await draft(2);
+  const {runId} = await run.start({planId:plan.planId, concurrency:2});
+  requestInstantPump(); // The IPC Start action starts the event-driven pump.
+  await eventually(() => expect(broker.pendingWorkerSpawns()).toHaveLength(2));
+  const a = join(`${runId}:a`), b = join(`${runId}:b`);
+  finish(a, `${runId}:a`, 'The answer needs details.');
+  await eventually(() => expect(broker.pendingWorkerSpawns().some(w => w.task.includes(`${runId}_r1:a`))).toBe(true));
+  finish(b, `${runId}:b`, 'Source B cited.');
+  await eventually(() => expect(broker.pendingWorkerSpawns().some(w => w.task.includes(`${runId}:d`))).toBe(true));
+  const correction = join(`${runId}_r1:a`), d = join(`${runId}:d`);
+  finish(correction, `${runId}_r1:a`, 'Source A cited.');
+  finish(d, `${runId}:d`, 'Summary B cited.');
+  await eventually(() => expect(broker.pendingWorkerSpawns().some(w => w.task.includes(`${runId}:c`))).toBe(true));
+  finish(join(`${runId}:c`), `${runId}:c`, 'Summary A cited.');
+  await eventually(() => expect(broker.pendingWorkerSpawns().some(w => w.task.includes(`${runId}:e`))).toBe(true));
+  finish(join(`${runId}:e`), `${runId}:e`, 'Both summaries compared.');
+  await eventually(() => expect(broker.pendingWorkerSpawns().some(w => w.task.includes(`${runId}:f`))).toBe(true));
+  finish(join(`${runId}:f`), `${runId}:f`, 'Comparison checked.');
+  await eventually(async () => expect(await run.status(sessionId)).toMatchObject({
+    status:'completed', primeReviewState:'complete', primeSummary:'Comparison checked.',
+    tasks:expect.arrayContaining([expect.objectContaining({id:'a', status:'passed', attempt:1})])
+  }));
+  expect(broker.pendingWorkerSpawns()).toEqual([]);
+});
+
 it('blocks mismatched evidence without releasing dependents; an independent task can still run', async () => {
   const { run, broker, draft, join, finish, startInstantRuntime } = await setup();
   const { plan, sessionId } = await draft(1);
@@ -281,6 +326,38 @@ it('blocks mismatched evidence without releasing dependents; an independent task
   await eventually(async () => expect((await run.status(sessionId))?.status).toBe('blocked'));
   expect(ask.mock.calls.filter(([text]) => text.startsWith('You are the Instant Prime. Review this one worker report'))).toHaveLength(1);
   expect(broker.pendingWorkerSpawns()).toEqual([]);
+});
+
+it.each(['accept', 'block'] as const)('sends a qualified blocker to Prime and follows its %s verdict', async decision => {
+  const { run, requestInstantPump, startInstantRuntime, broker, draft, join } = await setup();
+  const planned = [
+    {id:'a', task:'Inspect the source.', verify:'Cite the source.', dependsOn:[], readOnly:true},
+    {id:'b', task:'Summarize the source.', verify:'Use the cited source.', dependsOn:['a'], readOnly:true}
+  ];
+  ask.mockImplementation(async (prompt:string) => {
+    if (prompt.startsWith('You are the Instant Prime. Review this one worker report')) {
+      expect(prompt).toContain('actual runtime remains unverified');
+      return JSON.stringify({decision, reason:decision === 'accept' ? 'The inspection meets the check.' : 'The required runtime is unverified.'});
+    }
+    if (prompt.startsWith('You are the Instant prime reviewing the finished task plan')) return JSON.stringify({summary:'Reviewed.'});
+    return JSON.stringify({tasks:planned});
+  });
+  startInstantRuntime();
+  const {plan, sessionId} = await draft(1);
+  const {runId} = await run.start({planId:plan.planId, concurrency:1});
+  requestInstantPump();
+  await eventually(() => expect(broker.pendingWorkerSpawns()).toHaveLength(1));
+  const worker = join(`${runId}:a`);
+  broker.finishAgent(worker, [
+    `RESULT: INSTANT_DONE ${runId}:a`, 'CHANGES: Source cited.', 'VALIDATION: Inspected the source.',
+    'BLOCKERS: none for the inspection; actual runtime remains unverified.'
+  ].join('\n'));
+  if (decision === 'accept') {
+    await eventually(() => expect(broker.pendingWorkerSpawns().some(w => w.task.includes(`${runId}:b`))).toBe(true));
+  } else {
+    await eventually(async () => expect((await run.status(sessionId))?.tasks[0]).toMatchObject({status:'blocked', note:expect.stringContaining('runtime')}));
+    expect(broker.pendingWorkerSpawns()).toEqual([]);
+  }
 });
 
 it('gets exactly two bounded, read-only corrections for the same task and then blocks it', async () => {

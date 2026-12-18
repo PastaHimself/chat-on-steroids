@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { ChatModelCatalog } from '../src/shared/chat-models.js';
 import { makeTempDir, removeTempDir } from './helpers.js';
 import type { InstantWorkerJob } from '../src/main/instant-worker.js';
+import { parseInstantReport } from '../src/shared/instant-plan.js';
 
 // Real broker and private fixture session. No browser, provider, or app configuration is used.
 vi.mock('electron', () => ({ app: { getPath: () => '', getVersion: () => '0.0.0' }, safeStorage: {} }));
@@ -149,6 +150,23 @@ it.each([
   expect(instantWorkerOutcome(job, ref).status).toBe('blocked');
 });
 
+it.each([false, true])('preserves a real blocker when a blocked report later says none (oversized: %s)', async oversized => {
+  const ref = await dispatch();
+  expect(broker.bindConversation(ref.workerId, 'blocked-worker', ref.runId)).toBe(true);
+  const report = [
+    'RESULT: INSTANT_BLOCKED approved:check',
+    'CHANGES: ' + (oversized ? 'x'.repeat(4500) : 'No changes.'),
+    'VALIDATION: Could not verify.',
+    'BLOCKERS: The required source is missing.',
+    'BLOCKERS: none'
+  ].join('\n');
+  const staged = broker.stageWorkerConversationFinish('blocked-worker', report);
+  expect(staged).not.toBeNull();
+  expect(await broker.persistCriticalSwarmNow()).toBe(true);
+  staged!.commit();
+  expect(instantWorkerOutcome(job, ref)).toMatchObject({ status:'blocked', result:expect.stringContaining('required source is missing') });
+});
+
 it('accepts reports with leading or trailing prose around the structured lines', async () => {
   const ref = await dispatch();
   expect(broker.bindConversation(ref.workerId, 'test-worker', ref.runId)).toBe(true);
@@ -164,6 +182,43 @@ it('accepts reports with leading or trailing prose around the structured lines',
   expect(instantWorkerOutcome(job, ref).status).toBe('done');
 });
 
+it('shows the real blocker when a DONE report also reports an unfinished requirement', async () => {
+  const ref = await dispatch();
+  expect(broker.bindConversation(ref.workerId, 'incomplete-worker', ref.runId)).toBe(true);
+  broker.finishAgent({ conversationId:'incomplete-worker' }, [
+    'RESULT: INSTANT_DONE approved:check',
+    'CHANGES: Inspected the project.',
+    'VALIDATION: Inspected the available files.',
+    'BLOCKERS: The required source is missing.'
+  ].join('\n'));
+  expect(instantWorkerOutcome(job, ref)).toEqual({status:'blocked', result:'The required source is missing.'});
+});
+
+it.each([
+  'none. Rendering is outside this module; the values can be adjusted.',
+  'none for the specification; actual runtime behavior remains unverified.'
+])('sends a qualified no-blocker statement to review with its caveat intact (%s)', async caveat => {
+  const ref = await dispatch();
+  expect(broker.bindConversation(ref.workerId, 'qualified-worker', ref.runId)).toBe(true);
+  const report = [
+    'RESULT: INSTANT_DONE approved:check', 'CHANGES: Inspected the project.',
+    'VALIDATION: Inspected the available files.', `BLOCKERS: ${caveat}`
+  ].join('\n');
+  broker.finishAgent({ conversationId:'qualified-worker' }, report);
+  expect(instantWorkerOutcome(job, ref)).toEqual({status:'done', result:report});
+});
+
+it('does not drop a qualified blocker when an automatic JSON check only sees CHANGES', async () => {
+  job.task = { ...job.task, resultFormat:'json-object' };
+  const ref = await dispatch();
+  expect(broker.bindConversation(ref.workerId, 'qualified-json', ref.runId)).toBe(true);
+  broker.finishAgent({ conversationId:'qualified-json' }, [
+    'RESULT: INSTANT_DONE approved:check', 'CHANGES: {"path":"README.md"}',
+    'VALIDATION: Inspected the source.', 'BLOCKERS: none for this file; another required file is unavailable.'
+  ].join('\n'));
+  expect(instantWorkerOutcome(job, ref)).toMatchObject({status:'blocked', result:expect.stringContaining('another required file')});
+});
+
 it('accepts reports where structured fields appear in a different order', async () => {
   const ref = await dispatch();
   expect(broker.bindConversation(ref.workerId, 'test-worker', ref.runId)).toBe(true);
@@ -175,6 +230,35 @@ it('accepts reports where structured fields appear in a different order', async 
   ].join('\n');
   broker.finishAgent({ conversationId: 'test-worker' }, report);
   expect(instantWorkerOutcome(job, ref).status).toBe('done');
+});
+
+it.each([
+  ['missing validation', ['CHANGES: ' + 'x'.repeat(4500), 'BLOCKERS: none']],
+  ['missing changes', ['VALIDATION: Confirmed. ' + 'x'.repeat(4500), 'BLOCKERS: none']],
+  ['missing blockers', ['CHANGES: ' + 'x'.repeat(4500), 'VALIDATION: Confirmed.']],
+  ['contradictory blockers', ['CHANGES: ' + 'x'.repeat(4500), 'VALIDATION: Confirmed.', 'BLOCKERS: A required file is missing.', 'BLOCKERS: none']],
+  ['contradictory results', ['CHANGES: ' + 'x'.repeat(4500), 'VALIDATION: Confirmed.', 'BLOCKERS: none', 'RESULT: INSTANT_BLOCKED approved:check']]
+])('never promotes an oversized report with %s to a successful outcome', async (_label, fields) => {
+  const ref = await dispatch();
+  expect(broker.bindConversation(ref.workerId, 'oversize-incomplete', ref.runId)).toBe(true);
+  const staged = broker.stageWorkerConversationFinish('oversize-incomplete', [
+    'RESULT: INSTANT_DONE approved:check', ...fields
+  ].join('\n'));
+  expect(staged).not.toBeNull();
+  expect(await broker.persistCriticalSwarmNow()).toBe(true);
+  staged!.commit();
+  expect(instantWorkerOutcome(job, ref).status).toBe('blocked');
+});
+
+it.each([
+  ['missing blockers', 'CHANGES: Answer\nVALIDATION: Checked.'],
+  ['conflicting blockers', 'CHANGES: Answer\nVALIDATION: Checked.\nBLOCKERS: Source unavailable.\nBLOCKERS: none'],
+  ['conflicting results', 'CHANGES: Answer\nVALIDATION: Checked.\nBLOCKERS: none\nRESULT: INSTANT_BLOCKED approved:check']
+])('does not accept an ordinary report with %s', async (_label, fields) => {
+  const ref = await dispatch();
+  expect(broker.bindConversation(ref.workerId, 'incomplete-worker', ref.runId)).toBe(true);
+  broker.finishAgent({ conversationId:'incomplete-worker' }, `RESULT: INSTANT_DONE approved:check\n${fields}`);
+  expect(instantWorkerOutcome(job, ref).status).toBe('blocked');
 });
 
 it('fails closed across authority startup, errors and shutdown during an authorization', async () => {
@@ -221,6 +305,29 @@ it('gives a fresh correction attempt read-only broker authority, even for a plai
   expect(instantWorkerOutcome(job, retry).status).toBe('running');
 });
 
+it.each(['plain', 'json-object'] as const)('matches a correction to the same parsed %s report accepted at completion', async format => {
+  if (format === 'json-object') job.task = { ...job.task, resultFormat: 'json-object' };
+  const priorRef = await dispatch();
+  expect(broker.bindConversation(priorRef.workerId, 'initial-worker', priorRef.runId)).toBe(true);
+  const changes = format === 'json-object' ? '{"heading":"README"}' : 'Read the README heading.';
+  const priorReport = [
+    'Here is the completed work:',
+    'RESULT: INSTANT_DONE approved:check',
+    'VALIDATION: Confirmed the heading.',
+    `CHANGES: ${changes}`,
+    'BLOCKERS: none'
+  ].join('\n');
+  broker.finishAgent({ conversationId: 'initial-worker' }, priorReport);
+  const outcome = instantWorkerOutcome(job, priorRef);
+  expect(outcome).toEqual({ status: 'done', result: format === 'json-object' ? changes : priorReport });
+  job = { ...job, assignmentId: 'approved_r1:check', correction: {
+    attempt: 1, feedback: 'Clarify the evidence.', priorReport: outcome.status === 'done' ? outcome.result : '', priorRef
+  } };
+  await expect(dispatchInstantWorker({ ...job, correction: { ...job.correction!, priorReport: 'Fabricated.' } }, () => true))
+    .rejects.toThrow('previous confirmed worker report');
+  await expect(dispatch()).resolves.toMatchObject({ workerId: expect.any(String), runId: expect.any(String) });
+});
+
 it.each(['INSTANT_BLOCKED', 'INSTANT_DONE'] as const)('retains the actual blocker or fits an overlong %s browser report without inventing success', async marker => {
   const ref = await dispatch();
   expect(broker.bindConversation(ref.workerId, 'oversize-worker', ref.runId)).toBe(true);
@@ -249,4 +356,54 @@ it.each(['INSTANT_BLOCKED', 'INSTANT_DONE'] as const)('retains the actual blocke
     // VALIDATION evidence is preserved for the prime.
     expect(result).toMatchObject({ result: expect.stringContaining('static inspection') });
   }
+});
+
+it('retains the end of long validation evidence when fitting a completed report', async () => {
+  const ref = await dispatch();
+  expect(broker.bindConversation(ref.workerId, 'oversize-evidence', ref.runId)).toBe(true);
+  const report = [
+    'RESULT: INSTANT_DONE approved:check', 'CHANGES: ' + 'x'.repeat(4500),
+    'VALIDATION: ' + 'Observed details. '.repeat(60) + 'FINAL EVIDENCE CAVEAT', 'BLOCKERS: none'
+  ].join('\n');
+  const staged = broker.stageWorkerConversationFinish('oversize-evidence', report);
+  expect(staged).not.toBeNull();
+  expect(await broker.persistCriticalSwarmNow()).toBe(true);
+  staged!.commit();
+  expect(instantWorkerOutcome(job, ref)).toMatchObject({status:'done', result:expect.stringContaining('FINAL EVIDENCE CAVEAT')});
+});
+
+it('blocks rather than hiding validation evidence that cannot fit in the handoff', async () => {
+  const ref = await dispatch();
+  expect(broker.bindConversation(ref.workerId, 'oversize-validation', ref.runId)).toBe(true);
+  const report = [
+    'RESULT: INSTANT_DONE approved:check', 'CHANGES: An answer.',
+    'VALIDATION: ' + 'Observed details. '.repeat(400) + 'FINAL EVIDENCE CAVEAT', 'BLOCKERS: none'
+  ].join('\n');
+  const staged = broker.stageWorkerConversationFinish('oversize-validation', report);
+  expect(staged).not.toBeNull();
+  expect(await broker.persistCriticalSwarmNow()).toBe(true);
+  staged!.commit();
+  expect(instantWorkerOutcome(job, ref).status).toBe('blocked');
+});
+
+it('keeps a truncated formatted answer valid and readable as JSON', async () => {
+  const ref = await dispatch();
+  expect(broker.bindConversation(ref.workerId, 'oversize-formatted', ref.runId)).toBe(true);
+  const answer = ('First line with a quote " and an emoji 🐦.\n\n' + 'More text. '.repeat(40)).repeat(15);
+  const report = [
+    'RESULT: INSTANT_DONE approved:check', 'CHANGES: ANSWER_JSON ' + JSON.stringify(answer),
+    'VALIDATION: Checked the answer.', 'BLOCKERS: none'
+  ].join('\n');
+  const staged = broker.stageWorkerConversationFinish('oversize-formatted', report);
+  expect(staged).not.toBeNull();
+  expect(await broker.persistCriticalSwarmNow()).toBe(true);
+  staged!.commit();
+  const result = instantWorkerOutcome(job, ref);
+  expect(result.status).toBe('done');
+  if (result.status !== 'done') throw new Error('Expected a fitted answer');
+  const parsed = parseInstantReport(result.result, job.assignmentId);
+  expect(parsed.changes).toMatch(/^ANSWER_JSON /);
+  const fitted = JSON.parse(parsed.changes!.slice('ANSWER_JSON '.length));
+  expect(fitted).toContain('First line with a quote " and an emoji 🐦.\n\n');
+  expect(fitted).toContain('[truncated');
 });
